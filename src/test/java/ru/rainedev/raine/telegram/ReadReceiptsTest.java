@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 import ru.rainedev.raine.core.LowQualityException;
+import ru.rainedev.raine.core.Toolbox;
+import ru.rainedev.raine.llm.ToolCall;
 import ru.rainedev.raine.phone.ChatScreen;
 import ru.rainedev.raine.phone.MessageFormatter;
 import ru.rainedev.raine.tools.TelegramTools;
@@ -30,6 +32,48 @@ class ReadReceiptsTest {
     private static final long FIRST = 1L << 20;
     private static final long SECOND = 2L << 20;
     private static final long LATEST = 3L << 20;
+
+    private static ToolCall call(String name, String args) {
+        return new ToolCall(name, "function", new ToolCall.Function(name, args));
+    }
+
+    @Test void rejectedSwitchCannotLeaveTheOldRecipientActive() {
+        var open = call("open_chat_by_id", "{\"chat_id\":42}");
+        var send = call("send_telegram_message", "{\"text\":\"привет\",\"typos\":0}");
+        var other = call("open_chat_by_id", "{\"chat_id\":51}");
+        for (var batch : List.of(List.of(call("open_chat_by_id", "{}"), send),
+                List.of(call("open_chat_by_id", "{"), send),
+                List.of(call("open_chat_by_id", "{\"chat_id\":1.5}"), send),
+                List.of(open, other, send))) {
+            var fake = new FakeTdlib(null);
+            var box = new Toolbox(fake.tools(false).openById());
+            box.invoke(List.of(open));
+            assertTrue(box.names().contains(send.name()));
+            var result = box.invoke(batch);
+            assertFalse(fake.requests.stream().anyMatch(TdApi.SendMessage.class::isInstance), result.toString());
+            assertFalse(box.names().contains(send.name()));
+        }
+    }
+
+    @Test void liveLocationRequiresAnAlreadyOpenWritableChat() {
+        var fake = new FakeTdlib(null);
+        var tools = fake.tools(false);
+        var box = new Toolbox(tools.openById());
+        tools.addAllChatTools(0, tool -> box.add(tool.inScope(() -> false)));
+        String schema = box.asJson().toString();
+        assertTrue(schema.contains("send_live_location"));
+        assertFalse(box.names().contains("send_live_location"));
+        var open = call("open_chat_by_id", "{\"chat_id\":42}");
+        var share = call("send_live_location", "{\"latitude\":10,\"longitude\":20}");
+        var result = box.invoke(List.of(open, share));
+        assertTrue(result.getLast().content().contains("недоступен"));
+        assertTrue(box.names().contains("send_live_location"));
+        assertTrue(box.names().contains("stop_live_location"));
+        tools.closeOpened();
+        assertFalse(box.names().contains("send_live_location"));
+        assertFalse(box.names().contains("stop_live_location"));
+        assertFalse(fake.requests.stream().anyMatch(TdApi.SendMessage.class::isInstance));
+    }
 
     @Test
     void redeliveryAndOldHistoryCannotCancelANewerReminder(
@@ -359,6 +403,8 @@ class ReadReceiptsTest {
                     }
                     yield new TdApi.Ok();
                 }
+                case TdApi.GetMessage ignored -> head;
+                case TdApi.EditMessageLiveLocation ignored -> head;
                 case TdApi.SetOption ignored -> new TdApi.Ok();
                 case TdApi.SendChatAction ignored -> new TdApi.Ok();
                 case TdApi.SendMessage send -> message(SECOND, true,
@@ -372,6 +418,57 @@ class ReadReceiptsTest {
                         + request.getClass().getSimpleName());
             };
             return CompletableFuture.completedFuture((T) response);
+        }
+    }
+
+    @Test void aNewerIncomingMessagePreventsDeferralOfOldHistory(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var tools = new FakeTdlib(message(FIRST, false, "old")).tools(false);
+        var reminders = new ru.rainedev.raine.memory.DeferredReplies(dir.resolve("deferred"));
+        tools.deferredReplies(reminders);
+        tools.observeIncoming(message(SECOND, false, "newer"));
+        var result = tools.leaveOnRead(CHAT_ID, "title").call(JsonNodeFactory.instance.objectNode());
+        assertTrue(result.contains("newer message"), result);
+        assertEquals(Long.MAX_VALUE, reminders.millisUntilNext(0));
+    }
+
+    @Test void delayedConfirmationUsesTheOriginalTelegramTimestamp(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var fake = new FakeTdlib(null);
+        var tools = fake.tools(false);
+        var pending = new ru.rainedev.raine.memory.PendingReplies(dir.resolve("pending"));
+        var deferred = new ru.rainedev.raine.memory.DeferredReplies(dir.resolve("deferred"));
+        tools.pendingReplies(pending);
+        tools.deferredReplies(deferred);
+        var sent = message(FIRST, true, "скину потом");
+        sent.date = (int) java.time.Instant.now().getEpochSecond() - 90;
+        var send = new TdApi.SendMessage();
+        send.chatId = CHAT_ID;
+        var content = new TdApi.InputMessageText();
+        content.text = ((TdApi.MessageText) sent.content).text;
+        send.inputMessageContent = content;
+        fake.delivery.execute(send, () -> CompletableFuture.completedFuture(sent));
+        tools.reconcileConfirmed();
+        assertEquals(1, pending.waitingCount());
+        assertTrue(deferred.millisUntilNext(0) < Long.MAX_VALUE);
+        var answer = message(SECOND, false, "хорошо");
+        answer.date = sent.date + 5;
+        tools.observeIncoming(answer);
+        assertEquals(0, pending.waitingCount());
+        assertEquals(Long.MAX_VALUE, deferred.millisUntilNext(0));
+    }
+
+    @Test void canStopOnlyOurLiveLocationInTheCurrentChatEvenAfterRestart() {
+        for (int scenario = 0; scenario < 4; scenario++) {
+            var fake = new FakeTdlib(null);
+            var box = new Toolbox(fake.tools(false).openById());
+            box.invoke(List.of(call("open_chat_by_id", "{\"chat_id\":42}")));
+            fake.head = message(FIRST, scenario != 1, "other content");
+            if (scenario != 2) fake.head.content = new TdApi.MessageLiveLocation();
+            if (scenario == 3) fake.head.chatId++;
+            var result = box.invoke(List.of(call("stop_live_location", "{\"message_id\":" + FIRST + "}")));
+            assertEquals(scenario == 0, fake.requests.stream().anyMatch(TdApi.EditMessageLiveLocation.class::isInstance));
+            assertEquals(scenario == 0, result.getFirst().content().equals("Live location stopped."), result.toString());
         }
     }
 }

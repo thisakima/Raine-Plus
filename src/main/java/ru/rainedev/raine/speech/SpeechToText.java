@@ -14,6 +14,9 @@ import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.config.Config;
+import ru.rainedev.raine.llm.ChatResponse;
+import ru.rainedev.raine.llm.LlmFailure;
+import ru.rainedev.raine.llm.OpenAiCompatibleClient;
 
 /**
  * Распознавание речи из файла.
@@ -74,7 +77,9 @@ public final class SpeechToText {
             - No preamble, no self-reference, no "as an AI". Just the description.
             """;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper()
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(com.fasterxml.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION.mappedFeature());
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
 
     private final Config.Hearing config;
@@ -85,6 +90,21 @@ public final class SpeechToText {
      * потом доходит до рабочей — лишний запрос и лишняя задержка.
      */
     private volatile String workingModel;
+    private volatile long blockedUntil;
+
+    private boolean unavailable() {
+        return Thread.currentThread().isInterrupted() || System.currentTimeMillis() < blockedUntil;
+    }
+
+    private boolean failed(LlmFailure failure) {
+        if (failure == null) return false;
+        // Все модели слуха используют один ключ. Его отказ нельзя исправить сменой модели.
+        if (failure.requiresOperator()) {
+            blockedUntil = System.currentTimeMillis() + Duration.ofMinutes(5).toMillis();
+            log.warn("Распознавание приостановлено на 5 минут, проверьте ключ и баланс ({}).", failure.status());
+        }
+        return true;
+    }
 
     /**
      * Аудио-чат модель, которой шлюз отказал навсегда (например «нет доступного
@@ -169,7 +189,7 @@ public final class SpeechToText {
     public record Result(String text, String model, boolean audioUnderstanding) {}
 
     public Optional<Result> listenDetailed(byte[] audio, String filename, String contentType) {
-        if (!isAvailable()) {
+        if (!isAvailable() || unavailable()) {
             return Optional.empty();
         }
         if (audio == null || audio.length == 0 || audio.length > MAX_AUDIO_BYTES) return Optional.empty();
@@ -193,9 +213,11 @@ public final class SpeechToText {
             // пробуем транскрипционные, как для обычной конфигурации
         }
         for (String model : models()) {
-            if (Thread.currentThread().isInterrupted()) return Optional.empty();
+            if (unavailable()) return Optional.empty();
             if (isAudioChatModel(model)) continue;
             Optional<String> heard = listenWith(audio, filename, contentType, model);
+            // Успешная пустая расшифровка означает отсутствие речи.
+            if (heard.isPresent() && heard.get().isEmpty()) return Optional.empty();
             if (heard.isPresent() && !isInventedTranscript(heard.get())) {
                 workingModel = model;
                 return Optional.of(new Result(heard.get(), model, false));
@@ -402,6 +424,8 @@ public final class SpeechToText {
                     http, request, MAX_RESPONSE_BYTES, "Ответ аудио-чата");
             if (response.statusCode() / 100 != 2) {
                 String bodyText = response.body() == null ? "" : response.body();
+                failed(new LlmFailure(response.statusCode(), bodyText));
+                if (unavailable()) return Optional.empty();
                 // «нет канала, который читает аудио» — это не временный сбой, а
                 // свойство пары (модель, шлюз) сейчас: повторять на каждом видео
                 // бессмысленно. Запоминаем отказ и впредь идём сразу в whisper —
@@ -420,6 +444,7 @@ public final class SpeechToText {
             String dropped = response.headers().firstValue("x-pv-dropped-params").orElse("");
             if (qwen && dropped.contains("reasoning_effort")) log.warn("Шлюз не применил reasoning_effort для {}", config.model());
             var root = mapper.readTree(response.body());
+            if (failed(OpenAiCompatibleClient.embeddedFailure(root))) return Optional.empty();
             var reasoningTokens = root.path("usage").path("completion_tokens_details").path("reasoning_tokens");
             if (qwen && reasoningTokens.asInt(0) > 0) {
                 log.warn("{} вернула {} reasoning-токенов при reasoning_effort=none", config.model(), reasoningTokens.asInt());
@@ -431,11 +456,16 @@ public final class SpeechToText {
             // и usage показывал audio_tokens=0 при 191 текстовом токене.
             // Такой ответ — выдумка, и в память он попадать не должен: считаем
             // это отказом, чтобы сработал запасной путь (whisper).
-            String finish = root.path("choices").path(0).path("finish_reason").asText("");
-            if ("length".equals(finish)) {
-                // Обрезанный пересказ нельзя выдавать за полный: он попал бы
-                // в память как «услышанное». Пусть решает whisper-путь.
-                log.warn("Ответ {} обрезан по max_tokens — перехожу на распознавание", config.model());
+            var choice = root.path("choices").path(0);
+            var message = choice.path("message");
+            var finish = choice.path("finish_reason");
+            if ((choice.hasNonNull("finish_reason") && !finish.isTextual())
+                    || ChatResponse.incompleteReason(finish.asText(""))
+                    || (message.has("role") && !"assistant".equals(message.path("role").textValue()))
+                    || !message.path("content").isTextual() || !message.path("refusal").asText("").isBlank()
+                    || (message.hasNonNull("tool_calls") && !message.path("tool_calls").isEmpty())
+                    || message.hasNonNull("function_call")) {
+                log.warn("Неполный или некорректный ответ {} — перехожу на распознавание", config.model());
                 return Optional.empty();
             }
             var audioTokens = root.path("usage").path("prompt_tokens_details").path("audio_tokens");
@@ -444,7 +474,7 @@ public final class SpeechToText {
                         + "перехожу на распознавание", config.model());
                 return Optional.empty();
             }
-            String text = root.path("choices").path(0).path("message").path("content").asText("").strip();
+            String text = message.get("content").textValue().strip();
             return text.isEmpty() ? Optional.empty() : Optional.of(text);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -483,7 +513,9 @@ public final class SpeechToText {
                         http, request, MAX_RESPONSE_BYTES, "Ответ распознавания");
                 int status = response.statusCode();
                 if (status / 100 != 2) {
-                    log.warn("Распознавание моделью {} вернуло {}: {}", model, status, response.body());
+                    failed(new LlmFailure(status, response.body()));
+                    if (unavailable()) return Optional.empty();
+                    log.warn("Распознавание моделью {} вернуло HTTP {}", model, status);
                     // 408/429 — тоже временные: без повтора все модели подряд
                     // упирались в тот же rate limit и звук терялся.
                     if ((status == 408 || status == 429) && attempt < 2) {
@@ -499,11 +531,9 @@ public final class SpeechToText {
                     return Optional.empty();
                 }
                 com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(response.body());
-                if (root == null) {
-                    return Optional.empty();
-                }
-                String heard = root.path("text").asText("").strip();
-                return heard.isEmpty() ? Optional.empty() : Optional.of(heard);
+                if (root == null || failed(OpenAiCompatibleClient.embeddedFailure(root))
+                        || !root.path("text").isTextual()) return Optional.empty();
+                return Optional.of(root.get("text").textValue().strip());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return Optional.empty();

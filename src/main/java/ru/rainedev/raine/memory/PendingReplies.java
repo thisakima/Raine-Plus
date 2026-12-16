@@ -48,14 +48,19 @@ public final class PendingReplies {
      * Голосовые и фото не считаем: на них не всегда отвечают текстом,
      * и отслеживание только запутает.
      */
-    public synchronized void markSent(long chatId, String title, String text) {
+    public void markSent(long chatId, String title, String text) {
+        markSent(chatId, title, text, 0);
+    }
+
+    /** Подтверждение может прийти заметно позже самого сообщения. */
+    public synchronized void markSent(long chatId, String title, String text, int sentSeconds) {
         if (text == null || text.isBlank()) {
             return;
         }
         Entry previous = pending.get(chatId);
         // A follow-up cannot create another follow-up chain without an incoming reply.
         Entry entry = new Entry(chatId, title == null ? "" : title,
-                clock.millis(), text.strip(), previous != null && previous.reminded());
+                sentSeconds > 0 ? sentSeconds * 1000L : clock.millis(), text.strip(), previous != null && previous.reminded());
         pending.put(chatId, entry);
         persist();
     }
@@ -79,12 +84,16 @@ public final class PendingReplies {
      *
      * @return true, если она действительно ждала ответа в этом чате
      */
-    public synchronized boolean markAnswered(long chatId) {
-        if (pending.remove(chatId) != null) {
-            persist();
-            return true;
-        }
-        return false;
+    public boolean markAnswered(long chatId) {
+        return markAnswered(chatId, 0);
+    }
+
+    public synchronized boolean markAnswered(long chatId, long sentSeconds) {
+        Entry entry = pending.get(chatId);
+        if (entry == null || sentSeconds > 0 && sentSeconds < entry.atMillis() / 1000) return false;
+        pending.remove(chatId);
+        persist();
+        return true;
     }
 
     /** Считаем только диалоги, в которых последнее слово осталось за ней. */
@@ -95,6 +104,19 @@ public final class PendingReplies {
 
     public synchronized int waitingCount() {
         return pending.size();
+    }
+
+    /** Уже показанные или закрытые напоминания больше не сокращают паузу цикла. */
+    public synchronized long millisUntilNext(long olderThanMillis) {
+        long now = clock.millis();
+        long next = Long.MAX_VALUE;
+        for (Entry entry : pending.values()) {
+            if (entry.reminded()) continue;
+            long elapsed = now - entry.atMillis();
+            if (elapsed >= olderThanMillis) return 0L;
+            next = Math.min(next, olderThanMillis - elapsed);
+        }
+        return next;
     }
 
     /**
@@ -117,6 +139,11 @@ public final class PendingReplies {
         }
         if (!shown.isEmpty()) persist();
         return shown;
+    }
+
+    synchronized boolean isCurrent(long chatId, long atMillis) {
+        Entry entry = pending.get(chatId);
+        return entry != null && entry.reminded() && entry.atMillis() == atMillis;
     }
 
     private void load() {

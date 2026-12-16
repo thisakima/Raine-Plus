@@ -224,6 +224,7 @@ public final class Toolbox {
         try {
             // инструменты, появившиеся по ходу дела, живут в этом же наборе
             // и исчезнут вместе с ним
+            tool.beforeValidation().run();
             ObjectNode arguments = parse(call.arguments());
             for (JsonNode required : tool.parameters().path("required")) {
                 String name = required.asText();
@@ -243,7 +244,7 @@ public final class Toolbox {
             String result = tool.handler().call(arguments, appeared);
             // успешный вызов — единственный честный сигнал «этим она пользуется»:
             // отказ модели техникой не считается
-            ToolUsage.record(tool.name());
+            if (RecentActivity.completed(tool.name(), result)) ToolUsage.record(tool.name());
             return result;
         } catch (LowQualityException e) {
             throw e;

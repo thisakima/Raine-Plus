@@ -157,4 +157,16 @@ class ToolUsageTest {
         assertFalse(names.contains("wait"), "служебные в списке не нужны");
         assertTrue(names.contains("send_gift"));
     }
+
+    @Test void aRejectedActionDoesNotCountAsSuccessfulUsage() {
+        reset();
+        var call = new ru.rainedev.raine.llm.ToolCall("a", "function",
+                new ru.rainedev.raine.llm.ToolCall.Function("write_diary", "{}"));
+        var tools = new Toolbox(Tool.simple("write_diary", "", a -> "The diary isn't available right now."));
+        tools.invoke(java.util.List.of(call));
+        assertNull(ToolUsage.lastUsed("write_diary"));
+        tools.add(Tool.simple("write_diary", "", a -> "Diary page written."));
+        tools.invoke(java.util.List.of(call));
+        assertNotNull(ToolUsage.lastUsed("write_diary"));
+    }
 }

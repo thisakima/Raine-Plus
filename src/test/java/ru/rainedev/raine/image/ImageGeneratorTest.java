@@ -204,4 +204,31 @@ class ImageGeneratorTest {
                 () -> horde.generate("кошка", "", 768, 768, 5.0, 30));
         assertInstanceOf(java.io.IOException.class, failure.getCause());
     }
+
+    @Test
+    void incompletePromptMustNotStartImageGeneration() {
+        var prompts = new Prompts(dir.resolve("prompts"), new Config.Character("Raine", "Raine"));
+        ImageClient images = new ImageClient() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public byte[] generate(String positive, String negative, int width, int height,
+                                             double cfgScale, int steps) {
+                throw new AssertionError("Оборванный запрос ушёл на генерацию");
+            }
+        };
+        LlmClient model = new LlmClient() {
+            @Override public String modelName() { return "test"; }
+            @Override public double[] embedding(String input) { throw new UnsupportedOperationException(); }
+            @Override public ChatResponse chat(String system, List<Message> history, JsonNode tools) {
+                return new ChatResponse("id", "test", List.of(new ChatResponse.Choice(0,
+                        Message.assistant("POSITIVE: rain outside the window"), "length")), null);
+            }
+            @Override public String describeImage(String model, String system, String context, byte[] image) {
+                throw new AssertionError("Проверять нечего");
+            }
+        };
+        var camera = new ImageGenerator(images, model, prompts, dir.resolve("gallery"), "Raine", "test", 1);
+        var failure = assertThrows(IllegalStateException.class,
+                () -> camera.take(new ImageGenerator.Shot("Rain outside the window", false, "")));
+        assertTrue(failure.getMessage().contains("prompt"), failure::getMessage);
+    }
 }

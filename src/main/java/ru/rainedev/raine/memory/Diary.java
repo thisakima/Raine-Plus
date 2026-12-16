@@ -27,7 +27,9 @@ import org.slf4j.LoggerFactory;
 public final class Diary {
 
     private static final Logger log = LoggerFactory.getLogger(Diary.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(com.fasterxml.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION.mappedFeature());
     private static final String SEPARATOR = "---";
 
     /** Насколько уверенность записи влияет на её место в выдаче. */
@@ -118,13 +120,16 @@ public final class Diary {
         }
     }
 
-    private static DiaryEntry parse(Path file) throws IOException {
+    static DiaryEntry parse(Path file) throws IOException {
         String raw = Files.readString(file, java.nio.charset.StandardCharsets.UTF_8);
         String[] lines = raw.split("\n", 4);
         if (lines.length < 4 || !SEPARATOR.equals(lines[0].strip()) || !SEPARATOR.equals(lines[2].strip())) {
             throw new IllegalArgumentException("не найден заголовок с метаданными");
         }
         JsonNode meta = MAPPER.readTree(lines[1]);
+        if (meta == null || !meta.isObject()) {
+            throw new IllegalArgumentException("метаданные записи должны быть объектом");
+        }
         JsonNode vector = meta.path("embedding");
         double[] embedding = new double[vector.isArray() ? vector.size() : 0];
         boolean anySignal = false;
@@ -326,20 +331,21 @@ public final class Diary {
         }
     }
 
+    private static boolean sameContent(DiaryEntry current, Match match) {
+        return current != null && current.body().equals(match.entry().body())
+                && current.metadata().confidence() == match.entry().metadata().confidence();
+    }
+
     /**
      * Забирает запись в контекст: начисляет опыт, сохраняет на диск и убирает
-     * из выдачи. Пока контекст не сброшен, та же запись повторно не всплывёт —
+     * из выдачи. Возвращает null для уже забранной или устаревшей записи.
+     * Пока контекст не сброшен, та же запись повторно не всплывёт —
      * иначе она жевалась бы по кругу, занимая место.
      */
     public synchronized DiaryEntry take(Match match) {
+        DiaryEntry current = entries.get(match.entry().id());
+        if (!sameContent(current, match)) return null;
         DiaryEntry updated = use(match);
-        // Запись могли убрать, пока шёл поиск: сон сдал её в архив (retire),
-        // reload() перечитал каталог. use() тогда вернул её как есть и ничего
-        // не записал. Класть такую в taken нельзя: она бы «ожила» для
-        // queryAll и при проверке на повтор снова считалась бы активной.
-        if (!entries.containsKey(updated.id())) {
-            return updated;
-        }
         entries.remove(updated.id());
         // прячем из выдачи, но держим для queryAll: без этого пересказ,
         // выросший из записи, записывался бы поверх неё же
@@ -350,24 +356,14 @@ public final class Diary {
     /**
      * Начисляет опыт и сохраняет, но оставляет запись в выдаче.
      * Так поступает поиск по запросу: там от повторов защищаются в пределах
-     * одного запроса, а насовсем прятать запись незачем.
+     * одного запроса, а насовсем прятать запись незачем. Для устаревшей выдачи возвращает null.
      */
     public synchronized DiaryEntry use(Match match) {
-        // запись могла уйти, пока шёл поиск: заархивирована сном (retire) или
-        // вычищена reload(). write() тогда СОЗДАЛ бы файл заново, и дневник
-        // задвоился бы с архивной версией — поэтому проверяем наличие
         boolean inTaken = taken.containsKey(match.entry().id());
-        boolean inEntries = entries.containsKey(match.entry().id());
-        if (!inTaken && !inEntries) {
-            return match.entry();
-        }
-        // Берём ТЕКУЩУЮ запись, а не снимок из выдачи: пока шёл поиск,
-        // другой поток мог уже начислить использование или поправить текст.
-        // Начисление поверх старого снимка теряло этот счётчик.
-        DiaryEntry current = inTaken ? taken.get(match.entry().id()) : entries.get(match.entry().id());
-        if (current == null) {
-            return match.entry();
-        }
+        DiaryEntry current = (inTaken ? taken : entries).get(match.entry().id());
+        // Параллельное использование меняет счётчик, но замена самого
+        // воспоминания делает вычисленную для старого текста близость неверной.
+        if (!sameContent(current, match)) return null;
         DiaryEntry updated = current
                 .withMetadata(current.metadata().used(match.relatedness(), Instant.now().toString()));
         write(updated);

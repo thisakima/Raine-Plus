@@ -27,6 +27,7 @@ class VisionTest {
     private static final class ScriptedLlm implements LlmClient {
     @Override public String modelName() { return "test-model"; }
         private final java.util.Queue<String> answers = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        Runnable onRequest = () -> {};
         volatile String lastModel = "";
         volatile String lastContext = "";
         private final java.util.concurrent.atomic.AtomicInteger seen =
@@ -50,6 +51,7 @@ class VisionTest {
         @Override
         public String describeImage(String model, String systemPrompt, String context, byte[] image) {
             seen.incrementAndGet();
+            onRequest.run();
             lastModel = model;
             lastContext = context;
             String answer = answers.poll();
@@ -331,4 +333,45 @@ class VisionTest {
         org.junit.jupiter.api.Assertions.assertNull(vision.nativeAttachment(image, Vision.Kind.PHOTO));
     }
 
+
+    @Test
+    void descriptionFollowsBytesEvenIfFileChangesDuringRequest(@TempDir Path dir) throws IOException {
+        var llm = new ScriptedLlm().willSee("кот").willSee("чайник");
+        var vision = visionWith(llm, dir.resolve("cache"));
+        var image = imageFile(dir, "image.jpg");
+        byte[] replacement = Files.readAllBytes(image);
+        replacement[123] = 45;
+        llm.onRequest = () -> {
+            try {
+                Files.write(image, replacement);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        assertTrue(vision.describe(image, Vision.Kind.PHOTO, List.of()).contains("кот"));
+        assertTrue(vision.describe(image, Vision.Kind.PHOTO, List.of()).contains("чайник"));
+        assertEquals(2, llm.seen.get());
+    }
+
+    @Test
+    void unreadableOrEmptyCaptionIsNotACacheHit(@TempDir Path dir) throws IOException {
+        var llm = new ScriptedLlm().willSee("кот").willSee("другой кот");
+        Path cache = dir.resolve("cache");
+        var vision = visionWith(llm, cache);
+        var image = imageFile(dir, "image.jpg");
+        vision.describe(image, Vision.Kind.PHOTO, List.of());
+        try (var files = Files.list(cache)) {
+            Files.writeString(files.findFirst().orElseThrow(), " \n");
+        }
+        assertTrue(vision.describe(image, Vision.Kind.PHOTO, List.of()).contains("другой кот"));
+    }
+
+    @Test
+    void cacheLimitAppliesOnlyToGeneratedDescriptions(@TempDir Path dir) throws IOException {
+        var note = Files.writeString(dir.resolve("important.md"), "запись");
+        var caption = Files.writeString(dir.resolve("chat_photo-" + "0".repeat(64) + ".md"), "фото");
+        visionWith(new ScriptedLlm(), dir).trimCache(0);
+        assertTrue(Files.exists(note));
+        assertTrue(Files.notExists(caption));
+    }
 }

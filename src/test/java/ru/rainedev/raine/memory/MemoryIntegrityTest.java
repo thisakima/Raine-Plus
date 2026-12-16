@@ -106,4 +106,58 @@ class MemoryIntegrityTest {
             assertEquals(.5, Similarity.cosine(new double[]{scale, scale}, new double[]{1, -1}), 1e-12);
         }
     }
+
+    @Test void onlyAnExplicitMinusOneMayForgetMemories() throws Exception {
+        for (String invalid : List.of("-2", "-0.995", "0.5,\"confidence\":-1", "-1,\"extra\":1")) {
+            var diary = new Diary(Files.createTempDirectory(dir, "memory"));
+            var original = diary.save("Обещание, которое нельзя терять", new double[]{1, 0});
+            var model = new Model("{\"confidence\":" + invalid + "}\nОшибочная замена записи.");
+            new SleepConsolidation(diary, model, "rewrite", diary.directory().resolve("archive"), 4000, new Random(1))
+                    .run(Duration.ofSeconds(2), () -> false);
+            assertTrue(Files.exists(diary.directory().resolve(original.id() + ".md")), invalid);
+            assertEquals(1, diary.size());
+        }
+    }
+
+    @Test void editingAMemoryWhileTheModelIsThinkingPreservesTheNewVersion() {
+        var diary = new Diary(dir);
+        var original = diary.save("Старая версия записи", new double[]{1, 0});
+        var file = dir.resolve(original.id() + ".md");
+        var sleep = new SleepConsolidation(diary, new Model("Пересказ старой версии записи"), () -> {
+            try {
+                Files.writeString(file, Files.readString(file).replace("Старая версия", "Новая версия"));
+            } catch (IOException e) { throw new java.io.UncheckedIOException(e); }
+            return "rewrite";
+        }, dir.resolve("archive"), 4000, new Random(1));
+        sleep.run(Duration.ofSeconds(2), () -> false);
+        assertEquals(1, diary.size());
+        assertEquals("Новая версия записи", diary.queryAll(new double[]{1, 0}).getFirst().entry().body());
+    }
+
+    @Test void daytimeEmbeddingsDoNotReduceTheNextNightBudget() {
+        var diary = new Diary(dir);
+        diary.save("Старая версия записи", new double[]{1, 0});
+        var model = new LlmClient() {
+            long spent = 100_000;
+            @Override public String modelName() { return "test"; }
+            @Override public double[] embedding(String input) { return new double[]{1, 0}; }
+            @Override public long drainEmbeddingTokens() { long n = spent; spent = 0; return n; }
+            @Override public ChatResponse chat(String system, List<Message> history, JsonNode tools) {
+                return new Model("Новая версия записи").chat(system, history, tools);
+            }
+        };
+        new SleepConsolidation(diary, model, "rewrite", dir.resolve("archive"), 4000, new Random(1))
+                .run(Duration.ofSeconds(2), () -> false);
+        assertEquals("Новая версия записи", diary.queryAll(new double[]{1, 0}).getFirst().entry().body());
+    }
+
+    @Test void plainTextToolMarkupCannotReplaceWorkingMemory() throws IOException {
+        var file = dir.resolve("notes");
+        Files.writeString(file, "помню");
+        for (var text : List.of("<tool_call>example</tool_call>", "<INVOKE name=\"example\">", "<｜tool▁calls▁begin｜>")) {
+            var memory = new WorkingMemory(file, new Model(text), "Test");
+            assertFalse(memory.update("sys", List.of(Message.user("test"))), text);
+            assertEquals("помню", Files.readString(file));
+        }
+    }
 }

@@ -324,19 +324,42 @@ def _billing_refusal(status, text):
     return False
 
 
+def _first_choice(packet):
+    choices = packet.get("choices") if isinstance(packet, dict) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return choices[0]
+    return {}
+
+
 def _embedded_billing_failure(packet):
-    """Некоторые шлюзы передают отказ ключа внутри HTTP 200 или события SSE."""
-    error = packet.get("error") if isinstance(packet, dict) else None
+    """Отказ ключа может прийти и в самом выборе при HTTP 200."""
+    if not isinstance(packet, dict):
+        return False
+    error = packet.get("error") or _first_choice(packet).get("error")
     if not isinstance(error, dict):
         return False
     code = str(error.get("code", "")).lower()
-    if code in ("invalid_api_key", "insufficient_quota"):
+    if {code, str(error.get("type", "")).lower()} & {"invalid_api_key", "insufficient_quota"}:
         return True
     try:
-        status = int(error.get("status", code))
+        status = int(error.get("status") or code)
     except (ValueError, TypeError):
         return False
     return _billing_refusal(status, str(error))
+
+
+def _failed_completion(packet, choice):
+    """Текст отказа, чужая роль и незаконченная реплика не являются речью."""
+    if packet.get("error") or choice.get("error"):
+        return True
+    reason = str(choice.get("finish_reason") or "").strip().lower()
+    if reason and reason not in ("stop", "end_turn"):
+        return True
+    for part in (choice.get("message"), choice.get("delta")):
+        if isinstance(part, dict) and (part.get("role") not in (None, "assistant")
+                                      or part.get("refusal") or part.get("tool_calls")):
+            return True
+    return False
 
 
 def _auth_headers(key):
@@ -839,6 +862,7 @@ class CallSession:
         self.reaped = False
         self.pending_utterances = 0
         self.stt_failure_reported = False
+        self.stt_blocked_until = 0.0
         
         # История диалога на протяжении всего звонка. Ограничена: иначе
         # к концу длинного звонка запрос растёт и его начинает отвергать шлюз
@@ -1020,12 +1044,14 @@ class CallSession:
         """Собеседник перебил бота в реальном времени."""
         # Каждый громкий кадр (10 мс) снова и снова звал этот метод, пока
         # tts_pending ждал синтез: сотни строк BARGE-IN и лишние поколения.
-        if self.interrupted:
+        # Пометка о прошлой фразе живёт до запроса модели. Новое распознавание
+        # уже можно перебить, даже если пометка ещё не прочитана.
+        if self.interrupted and not self.thinking and not self.bot_is_speaking:
             return
         print(f"[CallSession {self.call_id}] BARGE-IN: Caller interrupted {PROMPT_VARS['CHARACTER_NAME']}!", flush=True)
         # Текст предыдущего ответа не «перебит», если новая реплика ещё
         # только думалась: иначе модель получала чужую фразу в аннотации.
-        if not self.bot_is_speaking:
+        if not self.bot_is_speaking and not self.interrupted:
             self.current_bot_text = ""
         self.interrupted = True
         self.bot_is_speaking = False
@@ -1184,9 +1210,9 @@ class CallSession:
             name=f"call-out-{self.call_id}")
         self.out_thread.start()
 
-    def _send_frame_on_loop(self, chunk):
-        """Выполняется в общем asyncio-цикле: send_external_frame требует его."""
-        if self.out_stop.is_set() or not self.active:
+    def _send_frame_on_loop(self, chunk, generation):
+        """Кадр мог дождаться своей очереди в asyncio уже после перебивания."""
+        if self.out_stop.is_set() or not self.active or generation != self.speech_generation:
             return
         try:
             frame_data = ntgcalls.FrameData(
@@ -1238,7 +1264,9 @@ class CallSession:
                 time.sleep(min(next_tick - now, FRAME_SECONDS))
                 continue
             try:
-                chunk = self.out_queue.get_nowait()
+                with self.lock:
+                    generation = self.speech_generation
+                    chunk = self.out_queue.get_nowait()
             except queue.Empty:
                 chunk = silence
                 # thinking=True, пока идёт синтез запасного пути: bot_is_speaking
@@ -1252,7 +1280,7 @@ class CallSession:
                 chunk = (chunk + silence)[:FRAME_BYTES]
             # Сам вызов обязан идти в потоке цикла: биндинг ntgcalls берёт
             # текущий event loop, а в этом потоке его нет.
-            loop.call_soon_threadsafe(self._send_frame_on_loop, chunk)
+            loop.call_soon_threadsafe(self._send_frame_on_loop, chunk, generation)
             next_tick += FRAME_SECONDS
             # отстали больше чем на полсекунды — не пытаемся «догнать» рывком
             if time.perf_counter() - next_tick > 0.5:
@@ -1431,7 +1459,20 @@ class CallSession:
                 # детектиться до конца её обработки
                 self.thinking = False
 
+    def _hearing_account_unavailable(self):
+        # Оба пути распознавания используют один ключ. Его отказ относится
+        # ко всему звонку, повторно посылать тот же звук бессмысленно.
+        self.stt_blocked_until = time.monotonic() + KeyRing.COOLDOWN_SECONDS
+        if not self.stt_failure_reported:
+            self.stt_failure_reported = True
+            self.send_json({"event": "call_hearing_failed", "call_id": self.call_id,
+                            "user_id": self.user_id, "is_group": self.is_group,
+                            "reason": "Speech recognition unavailable; check the key and balance"})
+        return ""
+
     def transcribe(self, pcm_bytes):
+        if time.monotonic() < self.stt_blocked_until:
+            return ""
         try:
             arr = np.frombuffer(pcm_bytes, dtype=np.int16)
             # 16 кГц вместо 48: распознаванию этого достаточно, а на шлюз
@@ -1476,8 +1517,12 @@ class CallSession:
                                      headers=headers, json=payload, timeout=30)
                 if res.status_code == 200:
                     data = res.json()
-                    message = (data.get("choices") or [{}])[0].get("message", {})
-                    self.stt_failure_reported = False
+                    if _embedded_billing_failure(data):
+                        return self._hearing_account_unavailable()
+                    choice = _first_choice(data)
+                    if not choice or _failed_completion(data, choice):
+                        return self._transcribe_wav(wav, headers)
+                    message = choice.get("message") or {}
                     # Модель могла не принять аудио вовсе: шлюз отвечает 200,
                     # но звук молча выбрасывает, и модель сочиняет правдоподобное
                     # описание. Проверено на gemini-3.1-flash-lite: на чистой
@@ -1498,10 +1543,13 @@ class CallSession:
                     # шум, которого не было. Пробуем whisper на том же куске.
                     text = (message.get("content") or "").strip()
                     if text and not _is_speechless(text):
+                        self.stt_failure_reported = False
                         return text
                     print(f"[CallSession {self.call_id}] hearing returned noise, "
                           f"falling back to transcription: {text[:80]}", flush=True)
                     return self._transcribe_wav(wav, headers)
+                if _billing_refusal(res.status_code, res.text):
+                    return self._hearing_account_unavailable()
                 print(f"[CallSession {self.call_id}] audio model {HEARING_MODEL} -> HTTP {res.status_code}: "
                       f"{res.text[:200]}", flush=True)
             except Exception as e:
@@ -1564,10 +1612,9 @@ class CallSession:
                     if res.status_code == 200:
                         payload = res.json()
                         if _embedded_billing_failure(payload):
-                            stop_models = True
-                            break
+                            return self._hearing_account_unavailable()
                         text = payload.get("text") if isinstance(payload, dict) else None
-                        if not isinstance(text, str):
+                        if not isinstance(text, str) or payload.get("error"):
                             # Отсутствие поля text — некорректный ответ. Пустая строка — тишина.
                             break
                         with _stt_lock:
@@ -1581,9 +1628,8 @@ class CallSession:
                     # 401/402 и биллинговый 403 относятся к ключу, а не к
                     # модели: перебор ещё пяти моделей тем же ключом — это
                     # минуты ожидания в process_lock и потерянная реплика.
-                    if res.status_code in (401, 402) or _billing_refusal(res.status_code, res.text):
-                        stop_models = True
-                        break
+                    if _billing_refusal(res.status_code, res.text):
+                        return self._hearing_account_unavailable()
                     if res.status_code >= 500 and attempt == 1:
                         time.sleep(0.3)
                         continue
@@ -1671,12 +1717,14 @@ class CallSession:
         except Exception as e:
             print(f"[CallSession {self.call_id}] prompt refresh failed: {e}", flush=True)
 
-    def _user_content(self, caller_text):
+    def _user_content(self, caller_text, generation=None):
         """Помечает перебивание, чтобы модель понимала, на что отвечает."""
         user_content = caller_text
         # interrupted и current_bot_text крутит аудио-поток под self.lock —
         # читаем/снимаем флаг под тем же локом, иначе пометка уедет не в свой ход
         with self.lock:
+            if not self.active or (generation is not None and generation != self.speech_generation):
+                return None
             interrupted = self.interrupted
             interrupted_text = self.current_bot_text
             self.interrupted = False
@@ -1762,7 +1810,9 @@ class CallSession:
         try:
             # Снимаем флаг перебивания один раз на обе попытки. В истории
             # сохраняем слова человека без служебного описания.
-            user_content = self._user_content(caller_text)
+            user_content = self._user_content(caller_text, generation)
+            if user_content is None:
+                return ""
             streamed = self.generate_reply_streaming(user_content, generation)
             if generation != self.speech_generation or not self.active:
                 return ""
@@ -1816,8 +1866,17 @@ class CallSession:
         def queue_sentence(sentence):
             receipts.append((sentence, self._enqueue_tts(sentence, generation)))
 
+        def partial_or_retry():
+            # Повтор допустим только до первой поставленной в очередь фразы.
+            # Оборванное последнее слово нельзя озвучить или записать в историю.
+            if not receipts:
+                return None
+            complete = " ".join(sentence for sentence, _ in receipts)
+            return self._delivered_reply(complete, receipts, generation)
+
         full = []
         buf = ""
+        finished = False
         # Шлюз мог проигнорировать stream и ответить обычным completions:
         # тогда content лежит в message, а не в delta. Без этого запасного
         # чтения ответа не было бы вовсе — ни звука, ни реплики в памяти.
@@ -1842,35 +1901,41 @@ class CallSession:
                         break
                     if not raw:
                         continue
-                    line = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
+                    line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
                     line = line.strip()
-                    if line.startswith("data:"):
+                    event_data = line.startswith("data:")
+                    if event_data:
                         line = line[5:].strip()
                     if line == "[DONE]":
+                        finished = True
                         break
                     if not line or line.startswith(":"):
                         continue
                     try:
                         obj = json.loads(line)
-                    except Exception:
+                    except ValueError:
+                        # Повреждённая дельта могла содержать часть слова или отрицание.
+                        if event_data:
+                            return partial_or_retry()
                         continue
                     if not isinstance(obj, dict):
                         continue
                     if _embedded_billing_failure(obj):
                         LLM_KEYS.mark_dead(key_index)
-                        # Уже произнесённые фразы не должны прозвучать второй раз.
-                        if not full and not fallback_reply:
-                            return None
-                        break
-                    choices = obj.get("choices")
-                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        return partial_or_retry()
+                    choice = _first_choice(obj)
+                    if _failed_completion(obj, choice):
+                        return partial_or_retry()
+                    if not choice:
                         continue
+                    if choice.get("finish_reason"):
+                        finished = True
                     LLM_KEYS.mark_ok(key_index)
-                    message = choices[0].get("message")
+                    message = choice.get("message")
                     message_content = message.get("content") if isinstance(message, dict) else None
                     if isinstance(message_content, str) and message_content and not fallback_reply:
                         fallback_reply = message_content
-                    packet = choices[0].get("delta")
+                    packet = choice.get("delta")
                     delta = packet.get("content") if isinstance(packet, dict) else None
                     if not isinstance(delta, str) or not delta:
                         continue
@@ -1917,28 +1982,23 @@ class CallSession:
                     # и уже синтезированный звук в out_queue, — иначе отказ
                     # договаривал вслух
                     print(f"[CallSession {self.call_id}] LLM stream policy refusal", flush=True)
-                    self.speech_generation += 1
-                    self._drop_tts_queue()
                     with self.lock:
-                        self.bot_is_speaking = False
-                        self.speech_ends_at = 0.0
-                    self._clear_outbound()
+                        if generation == self.speech_generation:
+                            self.speech_generation += 1
+                            self._drop_tts_queue()
+                            self.bot_is_speaking = False
+                            self.speech_ends_at = 0.0
+                            self._clear_outbound()
                     return ""
+                if full and not finished:
+                    return partial_or_retry()
                 if (buf.strip() and generation == self.speech_generation
                         and not self._is_silence(buf)):
                     queue_sentence(buf.strip())
                 return self._delivered_reply(reply, receipts, generation)
         except Exception as e:
             print(f"[CallSession {self.call_id}] LLM stream error: {e}", flush=True)
-            # Если часть ответа уже прозвучала, не повторяем её целиком через
-            # запасной путь — это было бы эхо. Договариваем остаток буфера.
-            partial = "".join(full).strip()
-            if partial:
-                if (buf.strip() and generation == self.speech_generation
-                        and not self._is_silence(buf)):
-                    queue_sentence(buf.strip())
-                return self._delivered_reply(partial, receipts, generation)
-            return None
+            return partial_or_retry()
 
     def generate_reply(self, caller_text):
         self.refresh_prompt_if_stale()
@@ -1970,11 +2030,11 @@ class CallSession:
                             LLM_KEYS.mark_dead(key_index)
                             last_error = "account unavailable"
                             break
-                        choices = data.get("choices") or []
-                        if not choices:
-                            last_error = "empty choices"
+                        choice = _first_choice(data)
+                        if not choice or _failed_completion(data, choice):
+                            last_error = "missing or incomplete reply"
                             continue
-                        reply = (choices[0].get("message", {}).get("content") or "").strip()
+                        reply = (choice.get("message", {}).get("content") or "").strip()
                         if not reply:
                             # модель вернула только размышления — это не ответ для голоса
                             last_error = "empty content"

@@ -90,8 +90,10 @@ public final class WorkingMemory {
             return true;
         }
         List<Message> conversation = new ArrayList<>(context);
+        String original;
         try {
-            conversation.add(Message.user(buildPrompt(readNotes())));
+            original = readNotes();
+            conversation.add(Message.user(buildPrompt(original)));
         } catch (IOException e) {
             // Нельзя перезаписывать заметки, если модель не видела предыдущую версию.
             if (propagateFailure) throw new UncheckedIOException(e);
@@ -134,6 +136,21 @@ public final class WorkingMemory {
                 conversation.add(Message.user("Your last reply was empty. Write the updated "
                         + "things_to_remember as plain text only, briefly, preserving unfinished tasks."));
                 continue;
+            }
+            // Ответ мог занять минуты. Если заметки за это время поправили
+            // вручную, пересобираем их с новой версией в том же бюджете попыток.
+            try {
+                String current = readNotes();
+                if (!current.equals(original)) {
+                    original = current;
+                    conversation = new ArrayList<>(context);
+                    conversation.add(Message.user(buildPrompt(current)));
+                    continue;
+                }
+            } catch (IOException e) {
+                if (propagateFailure) throw new UncheckedIOException(e);
+                log.warn("Не удалось сверить заметки перед сохранением: {}", e.getMessage());
+                return false;
             }
             write(cleaned);
             return true;

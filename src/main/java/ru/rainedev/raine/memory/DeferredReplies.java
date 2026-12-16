@@ -70,7 +70,12 @@ public final class DeferredReplies {
      * ответа. Если находит — запоминает чат и время, чтобы позже
      * напомнить ей вернуться.
      */
-    public synchronized void checkLastSent(long chatId, String title, String text) {
+    public void checkLastSent(long chatId, String title, String text) {
+        checkLastSent(chatId, title, text, 0);
+    }
+
+    /** Подтверждение может прийти заметно позже самого сообщения. */
+    public synchronized void checkLastSent(long chatId, String title, String text, int sentSeconds) {
         if (text == null || text.isBlank()) {
             return;
         }
@@ -103,7 +108,7 @@ public final class DeferredReplies {
         }
         deferred.put(chatId, new Entry(chatId,
                 title == null ? "" : title,
-                clock.millis(),
+                sentSeconds > 0 ? sentSeconds * 1000L : clock.millis(),
                 text.strip(), false, 0));
         persist();
         log.info("Отложенный ответ запомнен для чата {}: {}", title, low);
@@ -113,10 +118,14 @@ public final class DeferredReplies {
      * Собеседник написал — значит контекст изменился, отложенный ответ
      * больше не нужен (она ответит в рамках нового разговора).
      */
-    public synchronized void cancelIfAnswered(long chatId) {
-        if (deferred.remove(chatId) != null) {
-            persist();
-        }
+    public void cancelIfAnswered(long chatId) {
+        cancelIfAnswered(chatId, 0);
+    }
+
+    public synchronized void cancelIfAnswered(long chatId, long sentSeconds) {
+        Entry entry = deferred.get(chatId);
+        if (entry == null || sentSeconds > 0 && sentSeconds < entry.atMillis() / 1000) return;
+        done(chatId);
     }
 
     /**
@@ -222,6 +231,11 @@ public final class DeferredReplies {
         if (deferred.remove(chatId) != null) {
             persist();
         }
+    }
+
+    synchronized boolean isCurrent(long chatId, long atMillis) {
+        Entry entry = deferred.get(chatId);
+        return entry != null && entry.reminded() && entry.atMillis() == atMillis;
     }
 
     private void load() {

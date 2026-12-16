@@ -30,7 +30,9 @@ public final class SleepConsolidation {
 
     private static final Logger log = LoggerFactory.getLogger(SleepConsolidation.class);
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
     /** Насколько часто берётся свежая запись, а не случайная. */
     private static final double RECENT_CHANCE = 0.8;
@@ -44,7 +46,7 @@ public final class SleepConsolidation {
     private static final double FACT = 0.9999;
 
     /** Такой уверенностью модель помечает то, что стоит забыть. */
-    private static final double FORGET = -0.99;
+    private static final double FORGET = -1;
 
     /** Внутренние предохранители бюджета ночи: конфигом больше не задаются.
      *  Это не поведение модели, а защита от бесконечной траты токенов во сне. */
@@ -105,6 +107,8 @@ public final class SleepConsolidation {
     public void run(Duration budget, BooleanSupplier wokeUp) {
         if (budget.isZero() || budget.isNegative() || wokeUp.getAsBoolean()) return;
         requests = 0;
+        // Клиент общий с дневными запросами. Ночной лимит начинается здесь.
+        llm.drainEmbeddingTokens();
         tokens = 0;
         deadline = Instant.now().plus(budget);
         interrupted = wokeUp;
@@ -306,7 +310,11 @@ public final class SleepConsolidation {
                         try {
                             meta = MAPPER.readTree(text.substring(0, end + 1));
                         } catch (IOException ignored) {
-                            // не заголовок — оставляем как текст
+                            // Неоднозначный заголовок не должен решать судьбу записи.
+                            // Цитата кода без confidence по-прежнему остаётся текстом.
+                            if (text.substring(0, end).contains("\"confidence\"")) {
+                                return new StoreResult(List.of(), false);
+                            }
                         }
                         // заголовок — распарсенный объект с полем confidence.
                         // Числом его пишут не все модели («high», null): такая
@@ -315,13 +323,19 @@ public final class SleepConsolidation {
                             JsonNode value = meta.path("confidence");
                             if (value.isNumber()) {
                                 confidence = value.asDouble();
+                                // Удаление из активной памяти требует ровно -1.
+                                // Ошибочная шкала или округление не означают забывание.
+                                if (confidence < -0.99 && (meta.size() != 1
+                                        || value.decimalValue().compareTo(java.math.BigDecimal.ONE.negate()) != 0)) {
+                                    return new StoreResult(List.of(), false);
+                                }
                             }
                             if (!Double.isFinite(confidence)) return new StoreResult(List.of(), false);
                             text = text.substring(end + 1).strip();
                         }
                     }
                 }
-                if (confidence < FORGET) {
+                if (confidence == FORGET) {
                     explicitForget = true;
                     continue;
                 }
@@ -375,6 +389,13 @@ public final class SleepConsolidation {
         for (DiaryEntry entry : group) {
             if (entry.metadata().confidence() >= FACT) continue;
             Path file = diary.directory().resolve(entry.id() + ".md");
+            // Во время сетевого запроса запись могли отредактировать или закрепить
+            // как факт. Подмена исходника требует отката всей группы.
+            DiaryEntry current = Diary.parse(file);
+            if (!current.body().equals(entry.body())
+                    || current.metadata().confidence() != entry.metadata().confidence()) {
+                throw new IOException("Запись " + entry.id() + " изменилась во время пересмотра");
+            }
             Path destination = archive.resolve(file.getFileName());
             // Старый архив может содержать тот же секундный id. Сохраняем обе версии.
             if (Files.exists(destination, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {

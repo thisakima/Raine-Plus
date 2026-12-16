@@ -169,6 +169,7 @@ public final class DiaryMemory implements Memory {
             // take() пишет на диск и может упасть: отметку о вставке ставим
             // только после успеха, иначе запись навсегда выпадет из контекста.
             DiaryEntry entry = diary.take(match);
+            if (entry == null) continue;
             injected.add(fingerprint);
             String body = entry.body();
             if (body.length() > bodyRoom) {

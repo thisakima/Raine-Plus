@@ -234,4 +234,47 @@ class ReplyRemindersTest {
         reloaded.cancelIfAnswered(1);
         assertTrue(reloaded.due(0).isEmpty());
     }
+
+    @Test void pendingReplyOnlyShortensTheWaitUntilItIsShownOrAnswered() {
+        var file = dir.resolve("wait");
+        var pending = new PendingReplies(file, clock);
+        assertEquals(Long.MAX_VALUE, pending.millisUntilNext(1000));
+        pending.markSent(1, "friend", "привет");
+        assertEquals(1000, pending.millisUntilNext(1000));
+        pending = new PendingReplies(file, Clock.offset(clock, java.time.Duration.ofSeconds(1)));
+        assertEquals(0, pending.millisUntilNext(1000));
+        assertEquals(1, pending.stale(1000).size());
+        assertEquals(Long.MAX_VALUE, pending.millisUntilNext(1000));
+        pending.markSent(2, "another", "привет");
+        pending.markAnswered(2);
+        assertEquals(Long.MAX_VALUE, pending.millisUntilNext(1000));
+    }
+
+    @Test void olderMessagesAfterRestartDoNotCancelNewerPromisesOrWaits() {
+        var pending = new PendingReplies(dir.resolve("pending"), clock);
+        var deferred = new DeferredReplies(dir.resolve("deferred"), clock);
+        pending.markSent(42, "friend", "потом напишу");
+        deferred.checkLastSent(42, "friend", "потом напишу");
+        pending = new PendingReplies(dir.resolve("pending"), clock);
+        deferred = new DeferredReplies(dir.resolve("deferred"), clock);
+        assertFalse(pending.markAnswered(42, 99));
+        deferred.cancelIfAnswered(42, 99);
+        assertEquals(1, pending.waitingCount());
+        assertEquals(10, deferred.millisUntilNext(10));
+        assertTrue(pending.markAnswered(42, 101));
+        deferred.cancelIfAnswered(42, 101);
+        assertEquals(Long.MAX_VALUE, deferred.millisUntilNext(10));
+    }
+
+    @Test void newPromiseInTheSameChatDoesNotValidateAnOldReminder() {
+        var deferred = new DeferredReplies(dir.resolve("deferred"), clock);
+        deferred.defer(42, "friend", "first", 0);
+        var first = deferred.due(0).getFirst();
+        var reminder = new ReplyReminder(ReplyReminder.Kind.DEFERRED, 42, first.atMillis());
+        assertTrue(reminder.current(deferred, null));
+        deferred = new DeferredReplies(dir.resolve("deferred"), Clock.offset(clock, java.time.Duration.ofHours(1)));
+        deferred.defer(42, "friend", "second", 0);
+        assertEquals(1, deferred.due(0).size());
+        assertFalse(reminder.current(deferred, null));
+    }
 }

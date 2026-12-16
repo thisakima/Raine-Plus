@@ -109,4 +109,29 @@ class NightSleepTest {
         assertFalse(night.hasPlan(), "без её решения расписание не выдумывается");
         assertTrue(night.untilMorning().isEmpty());
     }
+
+    @Test void restartRejectsImpossibleOrExpiredPlans(@TempDir java.nio.file.Path dir) throws Exception {
+        var store = dir.resolve("night.txt");
+        java.nio.file.Files.writeString(store,
+                "day=2026-07-21\nbedtime=2026-07-22T09:00\nwake=2026-07-22T08:12\n");
+        assertFalse(new NightSleep(at("2026-07-21T18:00:00Z"), store).hasPlan());
+        // В повторяющийся осенний час локальное 02:30 уже прошло при втором 02:15.
+        var clock = Clock.fixed(Instant.parse("2026-10-25T01:15:00Z"), ZoneId.of("Europe/Berlin"));
+        java.nio.file.Files.writeString(store,
+                "day=2026-10-24\nbedtime=2026-10-25T01:00\nwake=2026-10-25T02:30\n");
+        assertFalse(new NightSleep(clock, store).hasPlan());
+    }
+
+    @Test void eveningReminderUsesOneNightAcrossMidnight() {
+        var night = new NightSleep(at("2026-07-21T20:45:00Z")); // 23:45 МСК
+        assertEquals(Long.MAX_VALUE, night.millisUntilBedtime(null));
+        var evening = LocalDateTime.of(2026, 7, 21, 23, 40);
+        var morning = LocalDateTime.of(2026, 7, 22, 8, 0);
+        night.planFrom(evening, morning);
+        assertEquals(0, night.millisUntilBedtime(null));
+        var reminded = night.plannedFor();
+        night.planFrom(evening.plusMinutes(25), morning);
+        assertEquals(Duration.ofMinutes(20).toMillis(), night.millisUntilBedtime(null));
+        assertEquals(Long.MAX_VALUE, night.millisUntilBedtime(reminded));
+    }
 }

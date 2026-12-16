@@ -76,9 +76,20 @@ public record ChatResponse(String id, String model, List<Choice> choices, Usage 
         return incompleteReason(choices.getFirst().finishReason());
     }
 
-    static boolean incompleteReason(String reason) {
-        return "length".equalsIgnoreCase(reason) || "max_tokens".equalsIgnoreCase(reason)
-                || "content_filter".equalsIgnoreCase(reason);
+    public boolean filtered() {
+        if (choices == null || choices.isEmpty() || choices.getFirst() == null) return false;
+        String reason = choices.getFirst().finishReason();
+        return reason != null && ("content_filter".equalsIgnoreCase(reason.strip())
+                || "safety".equalsIgnoreCase(reason.strip()));
+    }
+
+    public static boolean incompleteReason(String reason) {
+        if (reason == null) return false;
+        return switch (reason.strip().toLowerCase(java.util.Locale.ROOT)) {
+            case "length", "max_tokens", "max_output_tokens", "content_filter", "error",
+                    "cancelled", "canceled", "incomplete", "malformed_function_call", "safety" -> true;
+            default -> false;
+        };
     }
 
     public long totalTokens() {

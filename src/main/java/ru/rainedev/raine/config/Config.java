@@ -92,7 +92,15 @@ public record Config(
     /** Модели зрения. Дешёвая для потокового — стикеры и аватарки, основная
      *  для того, что важно разглядеть. Глубина разбора вложений — константа ChatScreen. */
     public record Vision(boolean enabled, String model, String cheapModel, String baseUrl, String apiKey,
-                         Path cacheDir) {}
+                         Path cacheDir) {
+        /** Отдельный провайдер наследует только основной ключ, как синтез и слух. */
+        public Llm provider(Llm main) {
+            if (baseUrl.isBlank() && apiKey.isBlank()) return main;
+            return new Llm(baseUrl.isBlank() ? main.baseUrl() : baseUrl,
+                    model.isBlank() ? main.model() : model,
+                    apiKey.isBlank() ? main.apiKeys().getFirst() : apiKey, main.temperature());
+        }
+    }
 
     /** Место для погоды. Время суток и сцена — факты, а не расписание. */
     public record Around(double latitude, double longitude) {}

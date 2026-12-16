@@ -239,4 +239,26 @@ class DiaryTest {
         assertEquals(1, match.relatedness());
         assertEquals(1, new Diary(dir).query(new double[] {0, 1}).getFirst().relatedness());
     }
+
+    @Test void staleMatchCannotHideOrCreditARewrittenEntry(@TempDir Path dir) throws IOException {
+        writeEntry(dir, "1000", "встреча завтра", new double[]{1, 0});
+        var diary = new Diary(dir);
+        var old = diary.query(new double[]{1, 0}).getFirst();
+        writeEntry(dir, "1000", "встреча отменена", new double[]{0, 1});
+        diary.reload();
+        org.junit.jupiter.api.Assertions.assertNull(diary.use(old));
+        org.junit.jupiter.api.Assertions.assertNull(diary.take(old));
+        var current = diary.query(new double[]{0, 1}).getFirst();
+        assertEquals(0, current.entry().metadata().usageCount());
+        assertEquals("встреча отменена", diary.take(current).body());
+        org.junit.jupiter.api.Assertions.assertNull(diary.take(current));
+        assertEquals(1, new Diary(dir).query(new double[]{0, 1}).getFirst().entry().metadata().usageCount());
+    }
+
+    @Test void ambiguousHeadersDoNotTurnProtectedFactsIntoOrdinaryMemories(@TempDir Path dir) throws IOException {
+        for (String header : List.of("null", "[]", "{} {}", "{\"confidence\":1,\"confidence\":0}")) {
+            Files.writeString(dir.resolve("1000.md"), "---\n" + header + "\n---\nimportant");
+            assertTrue(new Diary(dir).isEmpty(), header);
+        }
+    }
 }

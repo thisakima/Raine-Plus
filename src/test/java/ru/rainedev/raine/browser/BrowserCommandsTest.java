@@ -72,4 +72,24 @@ class BrowserCommandsTest {
             assertEquals("tabs", json.readTree(input.readLine()).path("action").asText());
         }
     }
+
+    @Test void noActionIsReportedSuccessfulWithoutAnAcknowledgement() throws Exception {
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             var bridge = CamoufoxBridge.connect(server.getLocalPort());
+             var peer = server.accept()) {
+            assertNotNull(bridge);
+            peer.getOutputStream().write("""
+                    {}
+                    {"ok":false}
+                    {"ok":true,"action":"tabs"}
+                    {"ok":"true"}
+                    {"ok":true,"action":"tab_close"}
+                    """.getBytes(StandardCharsets.UTF_8));
+            for (int i = 0; i < 4; i++) {
+                String result = bridge.closeTabAt(2);
+                assertTrue(result.startsWith("Ошибка"), result);
+            }
+            assertEquals("Вкладка закрыта.", bridge.closeTabAt(2));
+        }
+    }
 }

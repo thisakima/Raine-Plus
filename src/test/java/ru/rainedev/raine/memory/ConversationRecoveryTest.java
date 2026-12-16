@@ -16,6 +16,7 @@ class ConversationRecoveryTest {
     @TempDir Path dir;
 
     private static final class Model implements LlmClient {
+        final List<String> order = new java.util.ArrayList<>();
         int notesCalls;
         int summaries;
         boolean offline;
@@ -31,6 +32,7 @@ class ConversationRecoveryTest {
             String text;
             if ("notes".equals(system)) {
                 notesCalls++;
+                order.add(history.getFirst().content());
                 if ("rejected".equals(history.getFirst().content())) throw new LlmFailure(400, "bad request");
                 text = "Актуальные заметки";
             } else {
@@ -100,5 +102,37 @@ class ConversationRecoveryTest {
         llm.offline = true;
         var recovery = recovery(disk, llm);
         assertThrows(LlmFailure.class, () -> recovery.save(List.of(Message.user("unsaved"))));
+    }
+
+    @Test void restartResumesAtDiaryWithoutOverwritingNewerNotes() throws Exception {
+        var disk = new PendingConversations(dir.resolve("pending"));
+        var model = new Model();
+        model.noEmbeddings = true;
+        assertFalse(recovery(disk, model).save(List.of(Message.user("yesterday"))));
+        assertEquals(1, disk.waiting().size());
+        Path notes = dir.resolve("notes.txt");
+        Files.writeString(notes, "сегодня встречу отменили");
+        model.noEmbeddings = false;
+        recovery(disk, model).retryBatch();
+        assertEquals(1, model.notesCalls);
+        assertEquals("сегодня встречу отменили", Files.readString(notes));
+        assertEquals(1, new Diary(dir.resolve("diary")).size());
+        assertTrue(disk.waiting().isEmpty());
+    }
+
+    @Test void outagesAndConcurrentLiveSavesCannotReverseTheNotesTimeline() throws Exception {
+        var disk = new PendingConversations(dir.resolve("pending"));
+        Files.move(disk.keep(List.of(Message.user("встреча в пять"))), dir.resolve("pending/01.json"));
+        Files.move(disk.keep(List.of(Message.user("перенесли на семь"))), dir.resolve("pending/02.json"));
+        var model = new Model();
+        var recovery = recovery(disk, model);
+        model.offline = true;
+        recovery.retryBatch();
+        model.offline = false;
+        assertFalse(recovery.save(List.of(Message.user("отменили"))));
+        assertEquals(3, disk.waiting().size());
+        recovery.retryBatch();
+        assertEquals(List.of("встреча в пять", "перенесли на семь", "отменили"), model.order);
+        assertTrue(disk.waiting().isEmpty());
     }
 }

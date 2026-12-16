@@ -90,4 +90,79 @@ class EndpointRecoveryTest {
         assertTrue(answer.toolCalls().isEmpty());
         assertEquals(123, answer.totalTokens());
     }
+
+    @Test void missingProtocolDefaultsAreRestoredBeforeReusingTheReply() {
+        var client = client(request -> new Reply(200, """
+                {"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"wait"}}]}}]}
+                """, request));
+        var answer = client.chat("sys", List.of(), null).firstMessage().orElseThrow();
+        assertEquals(Message.Role.ASSISTANT, answer.role());
+        assertEquals("function", answer.toolCallsOrEmpty().getFirst().type());
+        var tools = new com.fasterxml.jackson.databind.ObjectMapper().createArrayNode().add("wait");
+        var history = List.of(answer, Message.toolResult("a", "ok"));
+        assertEquals("assistant", client.chatBody("sys", history, tools).path("messages").path(1).path("role").asText());
+    }
+
+    @Test void aWrongMessageRoleCannotExecuteTools() {
+        for (String role : List.of("system", "user", "tool")) {
+            var client = client(request -> new Reply(200, """
+                    {"choices":[{"message":{"role":"%s","tool_calls":[{"id":"a","function":{"name":"wait"}}]}}]}
+                    """.formatted(role), request));
+            assertThrows(LlmFailure.class, () -> client.chat("sys", List.of(), null));
+        }
+    }
+
+    @Test void cutOffImageDescriptionDoesNotBecomeARealCaption() {
+        for (String reason : List.of("length", "content_filter")) {
+            var client = client(request -> new Reply(200, """
+                    {"choices":[{"finish_reason":"%s","message":{"role":"assistant","content":"На фото виден"}}]}
+                    """.formatted(reason), request));
+            assertEquals("", client.describeImage("test", "sys", "", new byte[32]));
+        }
+    }
+
+    @Test void errorInsideAChoiceCannotTriggerAPartialAction() {
+        for (String code : List.of("invalid_api_key", "insufficient_quota")) {
+            var keys = new ArrayList<String>();
+            var client = client(request -> {
+                keys.add(request.headers().firstValue("Authorization").orElseThrow());
+                String body = keys.size() == 1 ? """
+                        {"choices":[{"error":{"type":"%s"},"message":{"tool_calls":[
+                          {"id":"a","function":{"name":"send"}}]}}]}
+                        """.formatted(code) : """
+                        {"choices":[{"message":{"content":"OK"}}]}
+                        """;
+                return new Reply(200, body, request);
+            });
+            var answer = client.chat("sys", List.of(), null);
+            assertEquals("OK", answer.text());
+            assertTrue(answer.toolCalls().isEmpty());
+            assertEquals(List.of("Bearer one", "Bearer two"), keys);
+        }
+    }
+
+    @Test void failedOrRefusedCompletionsDiscardEvenSyntacticallyValidCalls() {
+        for (String reason : List.of("error", " CANCELED ", "incomplete", "safety", "max_output_tokens", "stop")) {
+            var client = client(request -> new Reply(200, """
+                    {"choices":[{"finish_reason":"%s","message":{"refusal":%s,"tool_calls":[
+                      {"id":"a","function":{"name":"send"}}]}}]}
+                    """.formatted(reason, reason.equals("stop") ? "\"refused\"" : "null"), request));
+            var answer = client.chat("sys", List.of(), null);
+            assertTrue(answer.truncated(), reason);
+            assertTrue(answer.toolCalls().isEmpty());
+        }
+    }
+
+    @Test void accountErrorMentioningTokensCannotFlushConversationMemory() {
+        var failure = new LlmFailure(402, "insufficient credits for maximum context length");
+        assertTrue(failure.requiresOperator());
+        assertFalse(failure.contextOverflow());
+    }
+
+    @Test void visionCannotSaveAnEchoedUserMessageAsTheCaption() {
+        var client = client(request -> new Reply(200, """
+                {"choices":[{"message":{"role":"user","content":"describe this"}}]}
+                """, request));
+        assertThrows(LlmFailure.class, () -> client.describeImage("test", "sys", "", new byte[32]));
+    }
 }

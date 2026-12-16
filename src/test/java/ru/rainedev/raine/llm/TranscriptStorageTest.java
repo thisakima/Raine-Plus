@@ -27,4 +27,14 @@ class TranscriptStorageTest {
             }
         }
     }
+
+    @Test void trimmingDoesNotDeleteOtherFilesWithSimilarSuffixes(@TempDir Path dir) throws Exception {
+        var unrelated = Files.writeString(dir.resolve("notes.1response.json"), "keep");
+        var old = Files.writeString(dir.resolve("20250101-010203-001-1234abcd.1response.json"), "old");
+        var link = Files.createSymbolicLink(dir.resolve("20250101-010203-002-1234abcd.1response.json"), unrelated);
+        Transcript.savePair(dir, new ObjectMapper().createObjectNode(), "ok");
+        assertFalse(Files.exists(old));
+        assertTrue(Files.isSymbolicLink(link));
+        assertEquals("keep", Files.readString(unrelated));
+    }
 }

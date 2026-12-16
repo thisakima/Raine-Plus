@@ -9,7 +9,16 @@ import java.util.function.BooleanSupplier;
 
 /** Инструмент, доступный модели. Действовать она может только через них. */
 public record Tool(String name, String description, ObjectNode parameters, ContextualHandler handler,
-                   BooleanSupplier scope) {
+                   BooleanSupplier scope, Runnable beforeValidation) {
+    public Tool(String name, String description, ObjectNode parameters, ContextualHandler handler,
+                BooleanSupplier scope) {
+        this(name, description, parameters, handler, scope, () -> {});
+    }
+
+    /** Сброс привязки при попытке сменить контекст, даже если аргументы повреждены. */
+    public Tool beforeValidation(Runnable reset) {
+        return new Tool(name, description, parameters, handler, scope, reset);
+    }
 
     public Tool(String name, String description, ObjectNode parameters, ContextualHandler handler) {
         this(name, description, parameters, handler, null);
@@ -17,12 +26,12 @@ public record Tool(String name, String description, ObjectNode parameters, Conte
 
     /** Same action with a distinct name in the model's tool list. */
     Tool renamed(String newName) {
-        return new Tool(newName, description, parameters, handler, scope);
+        return new Tool(newName, description, parameters, handler, scope, beforeValidation);
     }
 
     /** Visible and callable only while the owning context is active. */
     public Tool inScope(BooleanSupplier active) {
-        return new Tool(name, description, parameters, handler, active);
+        return new Tool(name, description, parameters, handler, active, beforeValidation);
     }
 
     boolean available() {

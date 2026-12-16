@@ -165,4 +165,46 @@ class BrowserAudioTranscriptionTest {
             server.stop(0);
         }
     }
+
+    @Test void noSpeechIsAResultAndDoesNotTriggerMoreGuesses() throws Exception {
+        checkResponses("whisper-1", 200, "{\"text\":\"  \"}", 1, null, false);
+    }
+
+    @Test void blockedAudioKeyIsNotRetriedAcrossModelsOrClips() throws Exception {
+        checkResponses("gemini", 402, "payment required", 1, null, true);
+        checkResponses("whisper-1", 401, "bad key", 1, null, true);
+        checkResponses("whisper-1", 200,
+                "{\"error\":{\"type\":\"insufficient_quota\"},\"text\":\"false\"}", 1, null, true);
+    }
+
+    @Test void partialOrInvalidAudioIsNeverAcceptedAsHeardSpeech() throws Exception {
+        for (String message : java.util.List.of(
+                "{\"finish_reason\":\"cancelled\",\"message\":{\"content\":\"partial\"}}",
+                "{\"message\":{\"role\":\"user\",\"content\":\"prompt\"}}",
+                "{\"message\":{\"refusal\":\"denied\",\"content\":\"fragment\"}}")) {
+            checkResponses("gemini", 200, "{\"choices\":[" + message + "]}", 2, "heard words", false);
+        }
+        checkResponses("whisper-1", 200, "{\"text\":42}", 2, "heard words", false);
+    }
+
+    private static void checkResponses(String model, int status, String first, int expectedRequests,
+                                       String expectedText, boolean repeat) throws Exception {
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            boolean initial = requests.incrementAndGet() == 1;
+            exchange.getRequestBody().readAllBytes();
+            byte[] reply = (initial ? first : "{\"text\":\"heard words\"}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(initial ? status : 200, reply.length);
+            try (var out = exchange.getResponseBody()) { out.write(reply); }
+        });
+        server.start();
+        try {
+            var hearing = new SpeechToText(new Config.Hearing(true,
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1", "key", model, "en"));
+            assertEquals(expectedText, hearing.listen(audible(), "clip.wav", "audio/wav").orElse(null));
+            if (repeat) assertTrue(hearing.listen(audible(), "other.wav", "audio/wav").isEmpty());
+            assertEquals(expectedRequests, requests.get());
+        } finally { server.stop(0); }
+    }
 }

@@ -18,8 +18,20 @@ import ru.rainedev.raine.config.Config;
 @Tag("integration")
 class OpenAiCompatibleClientIntegrationTest {
 
-    private final Config config = Config.load();
-    private final LlmClient client = new OpenAiCompatibleClient(config.llm(), config.embedding());
+    private final LlmClient client = testClient();
+
+    private static LlmClient testClient() {
+        // Явно выбранная заглушка не должна зависеть от рабочего каталога
+        // Gradle, читать ключи пользователя или наследовать адрес эмбеддингов.
+        String endpoint = System.getenv("RAINE_TEST_LLM_URL");
+        if (endpoint != null) {
+            if (endpoint.isBlank()) throw new IllegalArgumentException("RAINE_TEST_LLM_URL is empty");
+            return new OpenAiCompatibleClient(new Config.Llm(endpoint, "local-chat", "test", 0),
+                    new Config.Embedding(endpoint, "test", "local-vector"));
+        }
+        var config = Config.load(Config.defaultFile(), false);
+        return new OpenAiCompatibleClient(config.llm(), config.embedding());
+    }
 
     @Test
     void callsToolInsteadOfAnsweringWithText() throws Exception {

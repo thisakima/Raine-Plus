@@ -147,6 +147,15 @@ class SchemeTests(unittest.TestCase):
             self.bridge._with_scheme("file:///etc/passwd")
         self.assertEqual(self.bridge._with_scheme(" //example.org "), "https://example.org")
 
+    def test_control_characters_do_not_bypass_forbidden_schemes(self):
+        # URL-парсер вырезает табы/переводы строк и обрезает C0-символы по
+        # краям: сырой regex видел «file\n:///...», а браузер — настоящий file:.
+        for url in ("file\n:///etc/passwd", "file\t:///etc/passwd",
+                    "\x00file:///etc/passwd", "java\tscript:alert(1)",
+                    "view-source\n:http://example.org", "JAVA\nSCRIPT:alert(1)"):
+            with self.assertRaises(ValueError, msg=url):
+                self.bridge._with_scheme(url)
+
     def test_plain_words_become_a_search(self):
         self.assertIn("google.com/search?q=", self.bridge._with_scheme("погода в москве"))
 
@@ -155,6 +164,60 @@ class SchemeTests(unittest.TestCase):
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.bridge = importlib.import_module("firefox_bridge")
+
+    def test_bookmark_save_preserves_the_link_and_an_unrelated_tmp_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "bookmarks.txt"
+            actual = path.with_name("real.txt")
+            path.symlink_to(actual)
+            other = path.with_name("bookmarks.txt.tmp")
+            other.write_text("unrelated", encoding="utf-8")
+            with patch.object(self.bridge, "BOOKMARKS_FILE", path):
+                self.bridge.save_bookmarks([("title", "https://example.org")])
+                self.assertTrue(path.is_symlink())
+                self.assertEqual("title\thttps://example.org\n", actual.read_text())
+                self.assertEqual("unrelated", other.read_text())
+                with patch.object(self.bridge.os, "replace", side_effect=OSError("read only")):
+                    with self.assertRaises(OSError):
+                        self.bridge.save_bookmarks([])
+                self.assertEqual([("title", "https://example.org")], self.bridge.load_bookmarks())
+                self.assertEqual([], list(path.parent.glob(".bookmarks-*")))
+
+    def test_expired_gesture_releases_button_and_reports_only_completed_points(self):
+        for action in (self.bridge.cmd_drag, self.bridge.cmd_draw):
+            page = Mock()
+            state = {"known": False}
+            with patch.object(self.bridge, "page", return_value=page), \
+                    patch.object(self.bridge, "_mouse_state", state), \
+                    patch.object(self.bridge.time, "sleep"), \
+                    patch.object(self.bridge, "GESTURE_BUDGET_SECONDS", 1), \
+                    patch.object(self.bridge.time, "monotonic", side_effect=[0, 0.1, 1.5]):
+                result = action({"points": [{"x": 1, "y": 2}, {"x": 1000, "y": 700}]})
+                self.assertIn("error", result)
+                self.assertEqual(1, result["points"])
+                page.mouse.up.assert_called_once()
+                self.assertEqual(page.mouse.move.call_args.args, (state["x"], state["y"]))
+                self.assertNotEqual(1000, state["x"])
+
+    def test_excess_points_are_not_silently_discarded(self):
+        page = Mock()
+        with patch.object(self.bridge, "page", return_value=page):
+            with self.assertRaises(ValueError):
+                self.bridge.cmd_draw({"points": [{"x": 1, "y": 2}] * 401})
+            page.mouse.down.assert_not_called()
+
+    def test_close_switches_focus_and_forgets_the_old_scrolling_position(self):
+        a, b, c = Mock(), Mock(), Mock()
+        for tab in (a, b, c):
+            tab.is_closed.return_value = False
+        b.close.side_effect = lambda: setattr(b.is_closed, "return_value", True)
+        with patch.object(self.bridge, "context", Mock(pages=[a, b, c])), \
+                patch.object(self.bridge, "current_page", b), \
+                patch.object(self.bridge, "_mouse_state", {"known": True, "x": 10, "y": 11}):
+            self.assertTrue(self.bridge.cmd_close({})["ok"])
+            self.assertIs(c, self.bridge.current_page)
+            c.bring_to_front.assert_called_once()
+            self.assertIsNone(self.bridge._current_mouse())
 
     def test_bookmark_titles_and_unreadable_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -225,6 +288,31 @@ class BridgeTests(unittest.TestCase):
         with patch.object(self.bridge, "send_json", side_effect=OSError("closed")) as send:
             self.assertFalse(self.bridge.process_line(None, '{}'))
             send.assert_called_once()
+
+    def test_closing_middle_tab_uses_neighbour_and_keeps_background_tabs_in_place(self):
+        tabs = [Mock() for _ in range(5)]
+        for tab in tabs:
+            tab.is_closed.return_value = False
+            tab.close.side_effect = lambda tab=tab: setattr(tab.is_closed, "return_value", True)
+        with patch.object(self.bridge, "context", Mock(pages=tabs)), \
+                patch.object(self.bridge, "current_page", tabs[1]):
+            self.assertEqual(4, self.bridge.cmd_tab_close({})["remaining"])
+            self.assertIs(tabs[2], self.bridge.current_page)
+            tabs[2].bring_to_front.assert_called_once()
+            self.bridge.cmd_tab_close({"index": 0})
+            self.assertIs(tabs[2], self.bridge.current_page)
+
+    def test_switch_failure_after_close_does_not_report_the_tab_as_still_open(self):
+        old, next_tab = Mock(), Mock()
+        old.is_closed.return_value = next_tab.is_closed.return_value = False
+        old.close.side_effect = lambda: setattr(old.is_closed, "return_value", True)
+        next_tab.bring_to_front.side_effect = RuntimeError("no focus")
+        with patch.object(self.bridge, "context", Mock(pages=[old, next_tab])), \
+                patch.object(self.bridge, "current_page", old):
+            result = self.bridge.cmd_tab_close({})
+            self.assertIn("error", result)
+            self.assertIn("закрыта", result["error"])
+            self.assertIsNone(self.bridge.current_page)
 
     def test_failed_switch_does_not_redirect_subsequent_actions(self):
         old, target = Mock(), Mock()

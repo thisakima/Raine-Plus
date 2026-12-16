@@ -314,7 +314,7 @@ public final class Vision {
         if (file == null) {
             return null;
         }
-        String remembered = fromCache(file, Kind.VIDEO);
+        String remembered = fromCache(videoCacheKey(file));
         if (remembered != null) {
             log.debug("Видео {} уже смотрела", file.getFileName());
         }
@@ -327,8 +327,9 @@ public final class Vision {
     public String describeVideo(List<VideoFrames.Frame> frames, List<Message> context, java.nio.file.Path file) {
         // разбор ролика — это шестнадцать обращений к зрению плюс расшифровка
         // звука; повторять их при каждом открытии чата непозволительно дорого
-        if (file != null) {
-            String remembered = fromCache(file, Kind.VIDEO);
+        Path cacheKey = videoCacheKey(file);
+        if (cacheKey != null) {
+            String remembered = fromCache(cacheKey);
             if (remembered != null) {
                 log.debug("Видео {} уже смотрела", file.getFileName());
                 return remembered;
@@ -341,7 +342,7 @@ public final class Vision {
                             + "\n</f>\n</video transcription>\n")
                     .orElse("");
             if (!onlySound.isEmpty() && file != null) {
-                toCache(file, Kind.VIDEO, onlySound);
+                toCache(cacheKey, onlySound);
             }
             return onlySound;
         }
@@ -386,7 +387,7 @@ public final class Vision {
             String described = speech.map(text -> "<video transcription>\n<f track=\"audio\">\n" + text
                     + "\n</f>\n</video transcription>\n").orElse("");
             if (file != null && !described.isEmpty()) {
-                toCache(file, Kind.VIDEO, described);
+                toCache(cacheKey, described);
             }
             return described;
         }
@@ -404,7 +405,7 @@ public final class Vision {
         String described = "<video transcription instructions=\"" + instruction + "\">\n" + timeline
                 + "</video transcription>\n";
         if (file != null && complete) {
-            toCache(file, Kind.VIDEO, described);
+            toCache(cacheKey, described);
         }
         return described;
     }
@@ -506,11 +507,6 @@ public final class Vision {
      * @return размеченное описание или пустая строка, если посмотреть не вышло
      */
     public String describe(Path file, Kind kind, List<Message> context) {
-        String cached = fromCache(file, kind);
-        if (cached != null) {
-            return wrap(kind, cached);
-        }
-
         byte[] image;
         try {
             // размер проверяем ДО чтения: readAllBytes на присланном файле —
@@ -521,7 +517,10 @@ public final class Vision {
                 log.info("Файл {} великоват ({} байт) — смотреть не буду", file.getFileName(), size);
                 return "";
             }
-            image = Files.readAllBytes(file);
+            try (var in = Files.newInputStream(file)) {
+                image = in.readNBytes((int) MAX_IMAGE_BYTES + 1);
+            }
+            if (image.length > MAX_IMAGE_BYTES) return "";
         } catch (IOException e) {
             log.warn("Не удалось прочитать {}: {}", file.getFileName(), e.getMessage());
             return "";
@@ -542,6 +541,12 @@ public final class Vision {
             return "";
         }
 
+        // Ключ относится к отправленным байтам. За время ответа модели
+        // файл с тем же именем может смениться или исчезнуть.
+        Path cacheKey = cacheFor(kind, sha256().digest(image));
+        String cached = fromCache(cacheKey);
+        if (cached != null) return wrap(kind, cached);
+
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             // на последней попытке дешёвую модель сменяет основная: дешёвая
             // отказывается заметно чаще, а переспрашивать её тем же самым —
@@ -557,7 +562,7 @@ public final class Vision {
                     continue;
                 }
                 if (description != null && !description.isBlank()) {
-                    toCache(file, kind, description.strip());
+                    toCache(cacheKey, description.strip());
                     log.info("Разглядела {}: {}", kind.tag, description.strip().lines().findFirst().orElse(""));
                     return wrap(kind, description.strip());
                 }
@@ -622,10 +627,11 @@ public final class Vision {
         return "<%s description>\n%s\n</%s>\n".formatted(kind.tag, description, kind.tag);
     }
 
-    private String fromCache(Path file, Kind kind) {
+    private String fromCache(Path cached) {
+        if (cached == null || !Files.isRegularFile(cached, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null;
         try {
-            Path cached = cacheFor(file, kind);
-            return Files.exists(cached) ? Files.readString(cached, java.nio.charset.StandardCharsets.UTF_8) : null;
+            String text = Files.readString(cached);
+            return text.isBlank() || refusal(text) ? null : text;
         } catch (IOException e) {
             return null;
         }
@@ -637,10 +643,11 @@ public final class Vision {
     private final java.util.concurrent.atomic.AtomicInteger writesSinceCleanup =
             new java.util.concurrent.atomic.AtomicInteger();
 
-    private void toCache(Path file, Kind kind, String description) {
+    private void toCache(Path cached, String description) {
+        if (cached == null) return;
         try {
             Files.createDirectories(cacheDir);
-            ru.rainedev.raine.storage.AtomicFiles.writeString(cacheFor(file, kind), description);
+            ru.rainedev.raine.storage.AtomicFiles.writeString(cached, description);
             cleanupCache();
         } catch (IOException e) {
             log.debug("Описание не сохранилось в кэш: {}", e.getMessage());
@@ -649,18 +656,20 @@ public final class Vision {
 
     /** Раз в 200 записей срезает кэш до лимита, удаляя самые старые файлы. */
     private void cleanupCache() {
-        if (writesSinceCleanup.incrementAndGet() < 200) {
-            return;
-        }
-        // getAndSet, а не set: между проверкой и сбросом могли прилететь
-        // инкременты — set(0) их стёр бы, и следующая чистка сдвинулась
-        writesSinceCleanup.getAndSet(0);
+        if (writesSinceCleanup.updateAndGet(n -> (n + 1) % 200) == 0) trimCache(MAX_CACHE_FILES);
+    }
+
+    private static final java.util.regex.Pattern CACHE_NAME = java.util.regex.Pattern.compile(
+            java.util.Arrays.stream(Kind.values()).map(kind -> kind.tag)
+                    .collect(java.util.stream.Collectors.joining("|", "(?:", ")-[0-9a-f]{64}\\.md")));
+
+    void trimCache(int limit) {
         try (var files = Files.list(cacheDir)) {
             var all = new java.util.ArrayList<Object[]>();
             // только свои .md: под верхнюю границу не должны попадать ни
             // недописанные AtomicFiles-времянки (.raine-*.tmp), ни мусор
-            files.filter(p -> Files.isRegularFile(p)
-                    && p.getFileName().toString().endsWith(".md")).forEach(p -> {
+            files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && CACHE_NAME.matcher(p.getFileName().toString()).matches()).forEach(p -> {
                 try {
                     all.add(new Object[]{Files.getLastModifiedTime(p).toMillis(), p});
                 } catch (IOException e) {
@@ -668,7 +677,7 @@ public final class Vision {
                 }
             });
             all.sort(java.util.Comparator.comparingLong(a -> (Long) a[0]));
-            int excess = all.size() - MAX_CACHE_FILES;
+            int excess = all.size() - Math.max(0, limit);
             for (int i = 0; i < excess; i++) {
                 try {
                     Files.deleteIfExists((Path) all.get(i)[1]);
@@ -684,14 +693,24 @@ public final class Vision {
         }
     }
 
-    private Path cacheFor(Path file, Kind kind) throws IOException {
+    private Path videoCacheKey(Path file) {
+        if (file == null) return null;
+        var digest = sha256();
+        try (var in = new java.security.DigestInputStream(Files.newInputStream(file), digest)) {
+            in.transferTo(java.io.OutputStream.nullOutputStream());
+            return cacheFor(Kind.VIDEO, digest.digest());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private Path cacheFor(Kind kind, byte[] hash) {
+        return cacheDir.resolve(kind.tag + "-" + java.util.HexFormat.of().formatHex(hash) + ".md");
+    }
+
+    private static java.security.MessageDigest sha256() {
         try {
-            var digest = java.security.MessageDigest.getInstance("SHA-256");
-            try (var in = Files.newInputStream(file);
-                 var data = new java.security.DigestInputStream(in, digest)) {
-                data.transferTo(java.io.OutputStream.nullOutputStream());
-            }
-            return cacheDir.resolve(kind.tag + "-" + java.util.HexFormat.of().formatHex(digest.digest()) + ".md");
+            return java.security.MessageDigest.getInstance("SHA-256");
         } catch (java.security.NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }

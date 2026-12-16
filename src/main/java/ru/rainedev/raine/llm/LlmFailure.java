@@ -2,7 +2,7 @@ package ru.rainedev.raine.llm;
 
 /** Status-bearing endpoint error; response bodies never need to be parsed by callers. */
 public final class LlmFailure extends IllegalStateException {
-        private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 1L;
     private final int status;
     public LlmFailure(int status, String message) { super(message); this.status = status; }
     public int status() { return status; }
@@ -10,7 +10,7 @@ public final class LlmFailure extends IllegalStateException {
     public boolean contextOverflow() {
         // 408/429 — лимит частоты, а не размер контекста: фраза «too many
         // tokens» в теле rate-limit'а иначе сбрасывала бы разговор
-        if (status == 408 || status == 429) {
+        if (status == 408 || status == 429 || requiresOperator()) {
             return false;
         }
         String text = getMessage() == null ? "" : getMessage().toLowerCase(java.util.Locale.ROOT);

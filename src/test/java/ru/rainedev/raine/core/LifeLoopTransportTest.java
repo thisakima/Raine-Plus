@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import ru.rainedev.raine.llm.ChatResponse;
 import ru.rainedev.raine.llm.LlmClient;
+import ru.rainedev.raine.llm.LlmFailure;
 import ru.rainedev.raine.llm.Message;
 import ru.rainedev.raine.llm.ToolCall;
 
@@ -154,6 +155,48 @@ class LifeLoopTransportTest {
         } finally {
             loop.stop();
             assertTrue(loop.awaitStopped(Duration.ofSeconds(3)), "цикл обязан остановиться");
+        }
+    }
+
+    @Test void failureOfAnUnrelatedOfflineRequestDoesNotStrandAChat(@TempDir Path directory) throws Exception {
+        var disk = new ru.rainedev.raine.memory.PendingConversations(directory);
+        var online = new AtomicBoolean();
+        var handled = new CountDownLatch(1);
+        var notice = new Notification("<notification chat_id=\"1\">new preview</notification>");
+        var attempts = new AtomicInteger();
+        LlmClient llm = new LlmClient() {
+            @Override public String modelName() { return "test"; }
+            @Override public double[] embedding(String input) { return new double[]{1}; }
+            @Override public ChatResponse chat(String system, List<Message> history, JsonNode tools) {
+                boolean included = history.stream().anyMatch(m -> m.content() != null
+                        && m.content().contains("new preview"));
+                if (attempts.incrementAndGet() == 1) {
+                    assertFalse(included);
+                    online.set(true);
+                    throw new LlmFailure(400, "Unrelated offline request rejected");
+                }
+                assertTrue(included);
+                return answer("wait", "{}");
+            }
+        };
+        var loop = new LifeLoop(llm, () -> "system", 10000, null, null, null, null, Toolbox::new);
+        loop.retryPause(Duration.ofMillis(20));
+        loop.recoverNotifications(new NotificationRecovery(disk, loop));
+        loop.transport(online::get, () -> 1L, ignored -> {}, () -> "", () -> {});
+        loop.onNotificationHandled(n -> {
+            assertEquals(notice.text(), n.text());
+            disk.done(n.pendingFile());
+            handled.countDown();
+        });
+        loop.submit(notice);
+        try {
+            loop.start();
+            assertTrue(handled.await(3, TimeUnit.SECONDS));
+            assertEquals(2, attempts.get());
+            assertTrue(disk.waitingFailures().isEmpty());
+        } finally {
+            loop.stop();
+            assertTrue(loop.awaitStopped(Duration.ofSeconds(2)));
         }
     }
 }

@@ -252,18 +252,6 @@ public final class TelegramTools {
         this.chatFolders = chatFolders;
     }
 
-    /** Последняя отправленная живая геолокация: чтобы её можно было остановить. */
-    // insertion-ordered: выталкиваем самую старую трансляцию, а не случайную
-    // (ConcurrentHashMap держит ключи в хэш-порядке и выгнал бы свежую —
-    // нужную для stop_live_location)
-    private record LiveEntry(TdApi.LiveLocation location, long expiresAtMillis) {}
-
-    private final java.util.Map<String, LiveEntry> liveLocations =
-            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
-
-    private static String locationKey(long chatId, long messageId) {
-        return chatId + ":" + messageId;
-    }
     private final TypingRhythm rhythm;
     /** Только для человеческого ритма печати, не для решений. */
     private final java.util.random.RandomGenerator random = new java.util.Random();
@@ -438,8 +426,8 @@ public final class TelegramTools {
             }
             lastIncoming.merge(message.chatId, message.id, Math::max);
             pruneTrackedChats();
-            if (closesReminder) deferredReplies.cancelIfAnswered(message.chatId);
-            wasWaiting = pendingReplies != null && pendingReplies.markAnswered(message.chatId);
+            if (closesReminder) deferredReplies.cancelIfAnswered(message.chatId, message.date);
+            wasWaiting = pendingReplies != null && pendingReplies.markAnswered(message.chatId, message.date);
         }
         // Ей ответили — тревога «а вдруг я сказала что-то не то» отпускает.
         // Только если она правда ждала: любой чужой трёп в группе, пост бота
@@ -510,10 +498,10 @@ public final class TelegramTools {
             // иначе входящее могло успеть закрыть долг, а мы бы его вернули
             if (pendingReplies != null && directChat) {
                 pendingReplies.markSent(message.chatId,
-                        safeTitle.isBlank() ? "chat " + message.chatId : safeTitle, visible);
+                        safeTitle.isBlank() ? "chat " + message.chatId : safeTitle, visible, message.date);
             }
             if (deferredReplies != null && directChat) {
-                deferredReplies.checkLastSent(message.chatId, safeTitle, visible);
+                deferredReplies.checkLastSent(message.chatId, safeTitle, visible, message.date);
             }
         }
     }
@@ -1560,6 +1548,7 @@ public final class TelegramTools {
                 addTool.accept(sendSilentMessage(chatId));
                 addTool.accept(sendVideoNote(chatId));
                 addTool.accept(sendLocation(chatId));
+                addTool.accept(sendLiveLocation(chatId));
                 addTool.accept(sendVenue(chatId));
                 addTool.accept(sendContact(chatId));
                 addTool.accept(sendDice(chatId));
@@ -1573,6 +1562,7 @@ public final class TelegramTools {
             if (telegram.canPostStories(chatId) || telegram.isPremium()) {
                 addTool.accept(postStoryTool());
             }
+            addTool.accept(stopLiveLocation(chatId));
             addTool.accept(chatPhoto(chatId));
             addTool.accept(react(chatId));
             addTool.accept(premiumReactionsTool(chatId));
@@ -1717,6 +1707,8 @@ public final class TelegramTools {
         addTool.accept(sendSilentMessage(chatId));
         addTool.accept(sendVideoNote(chatId));
         addTool.accept(sendLocation(chatId));
+        addTool.accept(sendLiveLocation(chatId));
+        addTool.accept(stopLiveLocation(chatId));
         addTool.accept(sendVenue(chatId));
         addTool.accept(sendContact(chatId));
         addTool.accept(sendDice(chatId));
@@ -1873,8 +1865,13 @@ public final class TelegramTools {
                     // страницу последним сообщением и исключаем отложенные отправки.
                     ChatRead read = markHistoryRead(loadChatHistory(chatId));
                     String why = arguments.path("why").asText("").strip();
-                    deferredReplies.defer(chatId, title,
-                            why.isEmpty() ? "прочитала и отложила" : why, minutes * 60_000L);
+                    synchronized (this) {
+                        if (lastIncoming.getOrDefault(chatId, 0L) > read.lastViewedId()) {
+                            return "A newer message arrived. Refresh this chat before setting a reminder.";
+                        }
+                        deferredReplies.defer(chatId, title,
+                                why.isEmpty() ? "прочитала и отложила" : why, minutes * 60_000L);
+                    }
                     log.info("Возврат в чат {} через {} мин: {}", chatId, minutes, why);
                     String status = read.lastViewedId() == 0 ? "No messages to mark as read."
                             : read.unconfirmed() ? "Read status is not yet confirmed." : "Chat marked as read.";
@@ -2022,7 +2019,7 @@ public final class TelegramTools {
                         // подпись — тоже её слова: проверка на зеркалирование
                         noteStyle(chatId, text);
                         long photoId;
-                        try (TypingIndicator ignored = TypingIndicator.uploadingPhoto(actions, chatId, topic)) {
+                        try (TypingIndicator _ = TypingIndicator.uploadingPhoto(actions, chatId, topic)) {
                             photoId = actions.sendPhoto(chatId, photo, text, target.replyId(), topic);
                             confirmedParts.add("photo " + photoName + " (message_id=" + photoId + ")");
                         }
@@ -2045,7 +2042,7 @@ public final class TelegramTools {
                         }
                         noteStyle(chatId, text);
                         long videoId;
-                        try (TypingIndicator ignored = TypingIndicator.uploadingVideo(actions, chatId, topic)) {
+                        try (TypingIndicator _ = TypingIndicator.uploadingVideo(actions, chatId, topic)) {
                             videoId = actions.sendVideo(chatId, video, text, target.replyId(), topic);
                             confirmedParts.add("video " + videoName + " (message_id=" + videoId + ")");
                         }
@@ -2064,7 +2061,7 @@ public final class TelegramTools {
                             return "There is no such voice message. Record one with record_audio first.";
                         }
                         long voiceId;
-                        try (TypingIndicator ignored = TypingIndicator.recordingVoice(actions, chatId, topic)) {
+                        try (TypingIndicator _ = TypingIndicator.recordingVoice(actions, chatId, topic)) {
                             voiceId = actions.sendVoice(chatId, recorded, secondsOf(recorded), target.replyId(), topic);
                             confirmedParts.add("voice " + audioName + " (message_id=" + voiceId + ")");
                         }
@@ -2202,7 +2199,7 @@ public final class TelegramTools {
                                double typoScale) {
         if (text == null || text.isBlank()) return 0;
         String original = text.strip();
-        try (TypingIndicator ignored = TypingIndicator.typing(actions, chatId, topic)) {
+        try (TypingIndicator _ = TypingIndicator.typing(actions, chatId, topic)) {
             rhythm.sleepBefore(original.length());
             String typed = ru.rainedev.raine.phone.Typos.maybe(original, typoRate(rhythm, typoScale),
                     java.util.concurrent.ThreadLocalRandom.current());
@@ -2572,7 +2569,7 @@ public final class TelegramTools {
                     } catch (RuntimeException e) {
                         return notFound(e) ? noSuchChat(chatId) : rethrow(e);
                     }
-                });
+                }).beforeValidation(() -> setOpenChat(0, new Object()));
     }
 
     private static boolean notFound(RuntimeException e) {
@@ -2628,8 +2625,8 @@ public final class TelegramTools {
                     } catch (ru.rainedev.raine.telegram.TelegramDelivery.Unavailable e) {
                         // обрыв посреди пересылки: исход неизвестен, и повтор
                         // мог бы задвоить. Она должна проверить чат, а не слать
-                        return "Forward outcome UNKNOWN — Telegram is unavailable. Do not repeat; "
-                                + "open the chat and check whether the messages arrived. " + e.getMessage();
+                        return (e.definitive() ? "Forward result: " : "Forward outcome UNKNOWN. ")
+                                + e.getMessage() + " Do not repeat; check the destination chat.";
                     }
                     log.info("Переслано сообщений: {} в чат {}", ids.length, toChatId);
 
@@ -4341,10 +4338,10 @@ public final class TelegramTools {
     /** Отправить локацию. */
     public Tool sendLocation(long chatId) {
         return Tool.named("send_location")
-                .describedAs("Send your current location or a specific place. Static locations work; live locations not supported in this TDLib version.")
+                .describedAs("Send one static location in the open chat. For temporary live sharing use #send_live_location.")
                 .requiredString("latitude", "Latitude")
                 .requiredString("longitude", "Longitude")
-                .optionalInteger("live_period", "Live location duration in seconds (0 = static — NOT SUPPORTED in this TDLib version)")
+                .optionalInteger("live_period", "Leave out or set to 0 for a static location.")
                 .optionalString("reply_to_message_id", "Optional reply target")
                 .optionalInteger("topic_id", "Optional. Forum topic id")
                 .build(args -> {
@@ -6812,22 +6809,15 @@ public final class TelegramTools {
                     minutes = Math.min(minutes, 12 * 60);
                     boolean night = arguments.path("until_morning").asBoolean(false);
                     ru.rainedev.raine.core.Rest.Outcome outcome;
-                    // запланированное время подъёма фиксируем ДО сна: после
-                    // пробуждения untilPlannedWake() уже ~0 и показывал бы
-                    // «planned wake» равным текущему моменту
-                    // LocalDateTime, а не LocalTime: время подъёма почти всегда
-                    // за полночь, и LocalTime.plusSeconds заворачивался —
-                    // «встану в 00:05» вместо «в 08:10»
-                    String plannedWake = night
-                            ? rest.untilPlannedWake()
-                                  .map(d -> " (planned wake " + java.time.LocalDateTime.now()
-                                          .plusSeconds(d.toSeconds()).toLocalTime()
-                                          .withSecond(0).withNano(0) + ")").orElse("")
-                            : "";
+                    String plannedWake = "";
                     if (night) {
-                        // до утра — это до её запланированного подъёма из
-                        // #plan_night, а не до случайного числа минут
                         var until = rest.untilPlannedWake();
+                        // Фиксируем до сна. Прибавление целых секунд к текущему
+                        // времени округляло подъём до предыдущей минуты.
+                        if (until.isPresent()) {
+                            var wake = rest.night().wakeTime().toLocalTime().withSecond(0).withNano(0);
+                            plannedWake = " (planned wake " + wake + ")";
+                        }
                         outcome = rest.restFor(
                                 until.orElse(java.time.Duration.ofMinutes(Math.max(minutes, 60))), true);
                     } else {
@@ -6873,8 +6863,9 @@ public final class TelegramTools {
                 .requiredString("wake", "When you want to get up tomorrow, HH:MM (24h)")
                 .build(arguments -> {
                     if (rest == null) return "Rest isn't available right now.";
-                    java.time.LocalDateTime bed = parseClock(arguments.path("bedtime").asText(""));
-                    java.time.LocalDateTime wake = parseClock(arguments.path("wake").asText(""));
+                    var now = java.time.LocalDateTime.now();
+                    var bed = parseClock(arguments.path("bedtime").asText(""), now);
+                    var wake = parseClock(arguments.path("wake").asText(""), now);
                     if (bed == null || wake == null) {
                         return "Give both times as HH:MM, like bedtime=23:40 wake=08:10.";
                     }
@@ -6885,11 +6876,12 @@ public final class TelegramTools {
     }
 
     /** «23:40» в ближайшем будущем; null — не разобралось. */
-    private java.time.LocalDateTime parseClock(String raw) {
+    static java.time.LocalDateTime parseClock(String raw, java.time.LocalDateTime now) {
         try {
             java.time.LocalTime time = java.time.LocalTime.parse(raw.strip());
-            java.time.LocalDateTime now = java.time.LocalDateTime.now();
-            java.time.LocalDateTime at = java.time.LocalDateTime.of(now.toLocalDate(), time);
+            // Отсчитываем от начала допустимого окна: в 00:15 отбой
+            // в 23:50 был 25 минут назад, а не через 23 часа 35 минут.
+            java.time.LocalDateTime at = now.minusHours(2).toLocalDate().atTime(time);
             // «00:30», сказанное вечером, — это уже следующая ночь. Прошедшее
             // время относим к ближайшим суткам, но не трогаем то, что прошло
             // всего пару часов: «23:40» в 23:50 значит «сейчас», а не завтра.
@@ -7174,7 +7166,7 @@ public final class TelegramTools {
     }
 
     /** Живая геолокация: точка, которая двигается, пока она идёт. */
-    public Tool sendLiveLocation() {
+    private Tool sendLiveLocation(long chatId) {
         return Tool.named("send_live_location")
                 .describedAs("Share a live location in the open chat: a point that stays live for "
                         + "the chosen time, like when you're walking somewhere and someone waits for "
@@ -7182,10 +7174,8 @@ public final class TelegramTools {
                 .requiredString("latitude", "Latitude, e.g. 55.751244")
                 .requiredString("longitude", "Longitude, e.g. 37.618423")
                 .optionalInteger("minutes", "How long it stays live, in minutes (default 60, max 480)")
-                .optionalInteger("heading", "Direction in degrees, 0-359, optional")
+                .optionalInteger("heading", "Direction in degrees, 1–360 or 0 for unknown")
                 .build(args -> {
-                    long chatId = currentChatId();
-                    if (chatId == 0) return "Open a chat first.";
                     int minutes = Math.clamp(Numbers.longAt(args, "minutes", 60), 1, 480);
                     double latitude;
                     double longitude;
@@ -7202,32 +7192,14 @@ public final class TelegramTools {
                     TdApi.Location point = new TdApi.Location(latitude, longitude, 0);
                     // TDLib: 1..360, 0 = неизвестно. 360 (север) — валидное
                     // значение, а не 359.
-                    int heading = (int) Numbers.longAt(args, "heading", 0);
-                    if (heading != 0) heading = Math.clamp(heading, 1, 360);
+                    int heading = Math.clamp(Numbers.longAt(args, "heading", 0), 0, 360);
                     TdApi.LiveLocation live = new TdApi.LiveLocation(point, minutes * 60, heading, 0);
                     TdApi.SendMessage request = new TdApi.SendMessage();
                     request.chatId = chatId;
                     request.inputMessageContent = new TdApi.InputMessageLiveLocation(live);
                     try {
                         TdApi.Message sent = telegram.perform(request);
-                        if (sent != null) {
-                            // абсолютный срок: раньше expiryOf вычислялся в
-                            // момент проверки и «протухание» никогда не наступало
-                            // итерация по synchronizedMap — строго под её мьютексом
-                            synchronized (liveLocations) {
-                                liveLocations.values().removeIf(e -> System.currentTimeMillis() >= e.expiresAtMillis());
-                                liveLocations.put(locationKey(chatId, sent.id),
-                                        new LiveEntry(live, System.currentTimeMillis() + minutes * 60_000L));
-                                // карта без предела росла бы весь срок жизни процесса
-                                while (liveLocations.size() > 40) {
-                                    var oldest = liveLocations.keySet().iterator().next();
-                                    liveLocations.remove(oldest);
-                                }
-                            }
-                        }
-                        return sent == null ? "Telegram did not return a live location message."
-                                : "Live location submitted for " + minutes + " min; message_id=" + sent.id
-                                        + ". Check delivery confirmation before claiming it was shared.";
+                        return "Live location shared for " + minutes + " min; message_id=" + sent.id + ".";
                     } catch (ru.rainedev.raine.telegram.TelegramDelivery.Unavailable e) {
                         return e.getMessage();
                     } catch (RuntimeException e) {
@@ -7237,58 +7209,22 @@ public final class TelegramTools {
     }
 
     /** Остановить живую геолокацию раньше срока. */
-    public Tool stopLiveLocation() {
+    private Tool stopLiveLocation(long chatId) {
         return Tool.named("stop_live_location")
-                .describedAs("Stop a live location you shared. Pass its message_id.")
+                .describedAs("Stop a live location you shared in the open chat. Pass its message_id.")
                 .requiredInteger("message_id", "Id of the live location message")
                 .build(args -> {
-                    long chatId = currentChatId();
                     long messageId = Numbers.longAt(args, "message_id", 0);
-                    if (messageId == 0) return "Open the chat and pass message_id.";
-                    String key = locationKey(chatId, messageId);
-                    LiveEntry entry = chatId == 0 ? null : liveLocations.get(key);
-                    if (entry == null) {
-                        // трансляцию могли запустить в другом чате, а потом
-                        // открыть этот: ищем по message_id среди всех живых.
-                        // Если совпало несколько — не останавливаем наугад.
-                        synchronized (liveLocations) {
-                            var matches = new java.util.ArrayList<java.util.Map.Entry<String, LiveEntry>>();
-                            for (var candidate : liveLocations.entrySet()) {
-                                String stored = candidate.getKey();
-                                int at = stored.lastIndexOf(':');
-                                if (at <= 0 || !stored.substring(at + 1).equals(String.valueOf(messageId))) {
-                                    continue;
-                                }
-                                matches.add(candidate);
-                            }
-                            if (matches.size() > 1) {
-                                return "More than one live location uses message_id " + messageId
-                                        + " in this session. Open the right chat and try again.";
-                            }
-                            if (matches.size() == 1) {
-                                var match = matches.getFirst();
-                                String stored = match.getKey();
-                                int at = stored.lastIndexOf(':');
-                                try {
-                                    chatId = Long.parseLong(stored.substring(0, at));
-                                    key = stored;
-                                    entry = match.getValue();
-                                } catch (NumberFormatException e) {
-                                    entry = null;
-                                }
-                            }
-                        }
-                    }
-                    if (entry == null || entry.location() == null) {
-                        return "The original live location is not in this session; cannot safely stop it without its coordinates.";
-                    }
+                    if (messageId <= 0) return "Pass a positive message_id.";
                     try {
-                        // остановить может только location == null: ненулевой
-                        // с live_period=0 уходит обычной точкой, и трансляция
-                        // продолжалась до исходного срока
-                        telegram.perform(new TdApi.EditMessageLiveLocation(chatId, messageId, null,
-                                null));
-                        liveLocations.remove(key);
+                        // Номера сообщений могут совпадать в разных чатах. Проверка
+                        // через TDLib работает и после перезапуска, без хранения координат.
+                        var original = telegram.message(chatId, messageId).orElse(null);
+                        if (original == null || original.chatId != chatId || original.id != messageId
+                                || !original.isOutgoing || !(original.content instanceof TdApi.MessageLiveLocation)) {
+                            return "No outgoing live location with this message_id in the open chat.";
+                        }
+                        telegram.perform(new TdApi.EditMessageLiveLocation(chatId, messageId, null, null));
                         return "Live location stopped.";
                     } catch (ru.rainedev.raine.telegram.TelegramDelivery.Unavailable e) {
                         return e.getMessage();

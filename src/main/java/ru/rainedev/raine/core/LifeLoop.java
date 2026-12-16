@@ -12,6 +12,7 @@ import ru.rainedev.raine.llm.LlmClient;
 import ru.rainedev.raine.llm.LlmFailure;
 import ru.rainedev.raine.llm.Message;
 import ru.rainedev.raine.llm.ToolCall;
+import ru.rainedev.raine.memory.ReplyReminder;
 import ru.rainedev.raine.memory.WorkingMemory;
 
 /**
@@ -112,19 +113,24 @@ public final class LifeLoop {
     private java.util.function.Consumer<Notification> onNotificationHandled = n -> {};
     private java.util.function.BiPredicate<Notification, RuntimeException> onNotificationFailed = (n, e) -> false;
     private Runnable onMomentEnded = () -> {};
-    private Runnable beforeMoment = () -> {};
+    private NotificationRecovery recovery;
+    private java.util.function.Predicate<ReplyReminder> currentReminder = reminder -> true;
     private Duration retryPause = Duration.ofSeconds(10);
 
-    static final class QueueFull extends RuntimeException {
+    static final class UnseenNotification extends RuntimeException {
         private static final long serialVersionUID = 1L;
-        QueueFull(String message) { super(message); }
+        UnseenNotification(String message) { super(message); }
+    }
+
+    public void currentReminder(java.util.function.Predicate<ReplyReminder> predicate) {
+        currentReminder = predicate;
     }
 
     void retryPause(Duration pause) { retryPause = pause; }
 
     /** Обработчик сообщает, какие уведомления будут показаны повторно. */
     public void recoverNotifications(NotificationRecovery recovery) {
-        beforeMoment = recovery::replay;
+        this.recovery = recovery;
         onNotificationFailed = recovery::failed;
     }
 
@@ -307,7 +313,7 @@ public final class LifeLoop {
                     transportGeneration = generation;
                 }
                 bindGen.accept(generation);
-                beforeMoment.run();
+                if (recovery != null) recovery.replay();
 
                 // Сначала поднимаем свежие входящие: ответ собеседника мог отменить напоминание.
                 if (transportUp) {
@@ -403,9 +409,31 @@ public final class LifeLoop {
                     List<ToolCall> calls = response.toolCalls();
                     String text = response.text();
                     boolean truncated = response.truncated();
+                    // отказ засчитываем только когда в ответе нет действий:
+                    // она могла процитировать бан модерации или чужое
+                    // сообщение с этими словами — и её действия валидны
+                    if (response.filtered() || (calls.isEmpty() && refusal(text))) {
+                        // Провайдер отказался отвечать на содержимое. Это не
+                        // «мысль»: в контекст её класть нельзя — она отравит
+                        // следующие шаги, а повтор в том же моменте упрётся
+                        // в тот же отказ. Заканчиваем момент, следующий
+                        // начнётся с чистого контекста.
+                        log.info("Провайдер отказался отвечать на этот контекст — пропускаю момент");
+                        // Провайдер не обработал показанные уведомления, но
+                        // это не повод терять их: сохраняем в pending, как
+                        // при любом сбое, иначе сообщения человека исчезают.
+                        failNotifications(snapshotNotifications,
+                                new RuntimeException("Provider refused this context"));
+                        snapshotNotifications.clear();
+                        seenNotifications = 0;
+                        momentDone = true;
+                        break;
+                    }
                     if (truncated || (calls.isEmpty() && text.isBlank())) {
                         if (++unusableReplies >= MAX_UNUSABLE_REPLIES) {
-                            throw new IllegalStateException("Модель несколько раз вернула пустой или обрезанный ответ");
+                            // Некорректный ответ шлюза не означает, что входящее обработано.
+                            // Повтор пройдёт после паузы, с одной копией уведомления на диске.
+                            throw new LlmFailure(502, "Модель несколько раз вернула пустой или обрезанный ответ");
                         }
                         snapshot.add(Message.user(truncated
                                 ? "Your previous response was cut off and no actions from it ran. "
@@ -416,26 +444,6 @@ public final class LifeLoop {
                     }
                     unusableReplies = 0;
                     if (!text.isBlank()) {
-                        // отказ засчитываем только когда в ответе нет действий:
-                        // она могла процитировать бан модерации или чужое
-                        // сообщение с этими словами — и её действия валидны
-                        if (calls.isEmpty() && refusal(text)) {
-                            // Провайдер отказался отвечать на содержимое. Это не
-                            // «мысль»: в контекст её класть нельзя — она отравит
-                            // следующие шаги, а повтор в том же моменте упрётся
-                            // в тот же отказ. Заканчиваем момент, следующий
-                            // начнётся с чистого контекста.
-                            log.info("Провайдер отказался отвечать на этот контекст — пропускаю момент");
-                            // Провайдер не обработал показанные уведомления, но
-                            // это не повод терять их: сохраняем в pending, как
-                            // при любом сбое, иначе сообщения человека исчезают.
-                            failNotifications(snapshotNotifications,
-                                    new RuntimeException("Provider refused this context"));
-                            snapshotNotifications.clear();
-                            seenNotifications = 0;
-                            momentDone = true;
-                            break;
-                        }
                         log.info("Мысли: {}", text.strip());
                         latestContext = text.strip();
                     }
@@ -568,7 +576,7 @@ public final class LifeLoop {
                         onNotificationHandled.accept(snapshotNotifications.get(i));
                     }
                     failNotifications(snapshotNotifications.subList(seenNotifications, snapshotNotifications.size()),
-                            new RuntimeException("Moment ended before the model responded to these notifications"));
+                            new UnseenNotification("Moment ended before the model responded to these notifications"));
                 }
                 snapshotNotifications.clear();
 
@@ -660,14 +668,11 @@ public final class LifeLoop {
                     phase = "error";
                     log.error("Ошибка в жизненном цикле", e);
                 }
-                // момент сорвался: не теряем входящие молча — отдаём их в обработчик
-                // сбоя (RaineApp сохраняет их в pending, чтобы разобрать позже).
-                // Возвращённые после смены транспорта — тоже: следующего момента
-                // может не быть, если ошибка пришла вместе с остановкой
-                List<Notification> failed = new ArrayList<>(interruptedNotifications);
-                failed.addAll(snapshotNotifications);
-                interruptedNotifications.clear();
-                boolean replaying = failNotifications(failed, e);
+                // Ошибка этого запроса относится только к показанным уведомлениям.
+                // Например, отказ в автономном режиме не должен заблокировать
+                // отложенное превью из Telegram до следующего запуска.
+                saveUnseen(interruptedNotifications);
+                boolean replaying = failNotifications(snapshotNotifications, e);
                 // Если модель даже не ответила, повторно показанные уведомления
                 // попадут в память на успешном шаге. Ответы и результаты действий
                 // всегда сохраняем, даже если сеть оборвалась на следующем шаге.
@@ -731,13 +736,8 @@ public final class LifeLoop {
                     saveCrashedTail(momentSnapshot);
                 } catch (RuntimeException ignored) {
                 }
-                // вынутые из очереди уведомления не теряем, как на остальных выходах:
-                // они вынуты, но не показаны и не сохранены — отдаём в обработчик сбоя.
-                // Возвращённые после смены транспорта — тоже
-                List<Notification> failed = new ArrayList<>(interruptedNotifications);
-                failed.addAll(snapshotNotifications);
-                interruptedNotifications.clear();
-                failNotifications(failed, new RuntimeException("StackOverflowError in moment", e));
+                saveUnseen(interruptedNotifications);
+                failNotifications(snapshotNotifications, new RuntimeException("StackOverflowError in moment", e));
                 snapshotNotifications.clear();
                 try {
                     Thread.sleep(Duration.ofSeconds(10));
@@ -774,7 +774,7 @@ public final class LifeLoop {
                 synchronized (incoming) {
                     returned = incoming.offerFirst(next);
                 }
-                if (!returned) failNotifications(List.of(next), new QueueFull("Queue full"));
+                if (!returned) failNotifications(List.of(next), new UnseenNotification("Queue full"));
                 return;
             }
         }
@@ -1172,6 +1172,12 @@ public final class LifeLoop {
         // Свежее уведомление из того же чата заменяет старое, включая catch-up.
         for (Notification notice : combined.reversed()) {
             String tag = chatNoticeTag(notice);
+            // За время ожидания модели, переподключения или перезапуска
+            // собеседник мог уже ответить. Проверяем перед добавлением в запрос.
+            if (notice.reminder() != null && !currentReminder.test(notice.reminder())) {
+                if (notice.pendingFile() != null) onNotificationHandled.accept(notice);
+                continue;
+            }
             if (tag != null && !seenChats.add(tag)) {
                 if (notice.pendingFile() != null) onNotificationHandled.accept(notice);
             } else {
@@ -1229,11 +1235,14 @@ public final class LifeLoop {
         return true;
     }
 
+    // Старые сохранённые превью могли начинаться сразу после тега, без перевода строки.
+    private static final java.util.regex.Pattern CHAT_NOTICE =
+            java.util.regex.Pattern.compile("<notification chat_id=\"-?[0-9]+\">");
+
     private static String chatNoticeTag(Notification notice) {
-        String text = notice.text();
-        if (notice.ownText() || text == null || !text.startsWith("<notification chat_id=\"")) return null;
-        int end = text.indexOf('\n');
-        return end < 0 ? null : text.substring(0, end);
+        if (notice.ownText() || notice.text() == null) return null;
+        var tag = CHAT_NOTICE.matcher(notice.text());
+        return tag.lookingAt() ? tag.group() : null;
     }
 
     /** Bind each notification's actions independently; bare names must never point at another chat. */
@@ -1272,7 +1281,7 @@ public final class LifeLoop {
     /** Добавить входящее уведомление в очередь (не блокирует, просто копится). */
     public void submit(Notification notification) {
         if (!trySubmit(notification)) {
-            failNotifications(List.of(notification), stopping ? new RuntimeException("Stopping") : new QueueFull("Queue full"));
+            failNotifications(List.of(notification), stopping ? new RuntimeException("Stopping") : new UnseenNotification("Queue full"));
         }
     }
 
@@ -1280,11 +1289,16 @@ public final class LifeLoop {
     public boolean trySubmit(Notification notification) {
         synchronized (incoming) {
             if (stopping) return false;
-            String tag = notification.pendingFile() == null ? null : chatNoticeTag(notification);
+            String tag = chatNoticeTag(notification);
+            if (notification.pendingFile() == null) {
+                boolean accepted = incoming.offer(notification);
+                if (accepted && tag != null && recovery != null) recovery.submitted(tag);
+                return accepted;
+            }
             // Восстановление идёт после catch-up. Старая копия не должна
             // вытеснить более свежее превью при дедупликации по чату.
-            if (tag == null || incoming.stream().noneMatch(n ->
-                    n.pendingFile() == null && tag.equals(chatNoticeTag(n)))) {
+            if (tag == null || ((recovery == null || !recovery.superseded(notification.pendingFile(), tag))
+                    && incoming.stream().noneMatch(n -> n.pendingFile() == null && tag.equals(chatNoticeTag(n))))) {
                 return incoming.offer(notification);
             }
         }
@@ -1305,6 +1319,12 @@ public final class LifeLoop {
     }
 
     /** Отдать уведомления обработчику сбоя, не теряя их из-за его собственной ошибки. */
+    private void saveUnseen(List<Notification> deferred) {
+        if (deferred.isEmpty()) return;
+        failNotifications(deferred, new UnseenNotification("Transport changed before this notification was shown"));
+        deferred.clear();
+    }
+
     private boolean failNotifications(List<Notification> notifications, RuntimeException cause) {
         boolean retryAll = !notifications.isEmpty();
         // Обработчик пишет через FileChannel. С выставленным флагом прерывания
@@ -1373,7 +1393,7 @@ public final class LifeLoop {
         }
         if (rejected != null) {
             failNotifications(List.of(rejected), stopping
-                    ? new RuntimeException("Stopping") : new QueueFull("Evicted by urgent notification"));
+                    ? new RuntimeException("Stopping") : new UnseenNotification("Evicted by urgent notification"));
         }
     }
 

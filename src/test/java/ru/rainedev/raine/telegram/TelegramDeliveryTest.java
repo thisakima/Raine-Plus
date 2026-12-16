@@ -485,4 +485,160 @@ class TelegramDeliveryTest {
         assertTrue(tracker.ready());
         assertEquals(2, tracker.drainConfirmed().size());
     }
+
+    @Test void journalOutageAfterSubmissionDoesNotOrphanMessageOrStory() throws Exception {
+        for (boolean story : List.of(false, true)) {
+            var parent = dir.resolve("store-" + story);
+            var file = parent.resolve("delivery.json");
+            var tracker = tracker(file);
+            var response = new CompletableFuture<TdApi.Message>();
+            var storyResponse = new CompletableFuture<TdApi.Story>();
+            if (story) {
+                assertThrows(TelegramDelivery.Unavailable.class,
+                        () -> tracker.execute(new TdApi.PostStory(), () -> storyResponse));
+            } else {
+                assertThrows(TelegramDelivery.Unavailable.class,
+                        () -> tracker.execute(text(1, "hello"), () -> response));
+            }
+            // TDLib принял запрос. На момент получения временного id диск недоступен.
+            var backup = Files.move(parent, dir.resolve("saved-" + story));
+            Files.writeString(parent, "temporarily unavailable");
+            if (story) {
+                var provisional = new TdApi.Story();
+                provisional.posterChatId = 1;
+                provisional.id = 2_000_000_001;
+                provisional.isBeingPosted = true;
+                storyResponse.complete(provisional);
+            } else {
+                response.complete(message(1, -10, true));
+            }
+            assertFalse(tracker.ready());
+            Files.delete(parent);
+            Files.move(backup, parent);
+            tracker.retryJournal();
+            assertFalse(tracker.ready());
+            if (story) {
+                var posted = new TdApi.Story();
+                posted.posterChatId = 1;
+                posted.id = 200;
+                tracker.storySucceeded(2_000_000_001, posted);
+            } else {
+                tracker.succeeded(-10, message(1, 200, false));
+                assertEquals(1, tracker.drainConfirmed().size());
+            }
+            assertTrue(tracker.ready());
+            assertTrue(tracker(file).ready());
+            assertTrue(tracker.statusPrompt().contains("messageId=200"));
+        }
+    }
+
+    @Test void partialBatchStillReportsFailureAfterRestart() {
+        var file = dir.resolve("partial.json");
+        var tracker = tracker(file);
+        var request = new TdApi.ForwardMessages();
+        request.chatId = 1;
+        request.messageIds = new long[]{10, 20};
+        var batch = new TdApi.Messages();
+        batch.messages = new TdApi.Message[]{null, message(1, -2, true)};
+        assertThrows(TelegramDelivery.Unavailable.class,
+                () -> tracker.execute(request, () -> CompletableFuture.completedFuture(batch)));
+        var restored = tracker(file);
+        restored.succeeded(-2, message(1, 200, false));
+        assertTrue(restored.ready());
+        assertTrue(restored.statusPrompt().contains(" FAILED "), restored.statusPrompt());
+        assertEquals(1, restored.drainConfirmed().size());
+    }
+
+    @Test void batchFailureKnownBeforeRestartCannotBecomeSuccess() {
+        var file = dir.resolve("batch.json");
+        var tracker = tracker(file);
+        var request = new TdApi.ForwardMessages();
+        request.chatId = 1;
+        request.messageIds = new long[]{10, 20};
+        var batch = new TdApi.Messages();
+        batch.messages = new TdApi.Message[]{message(1, -1, true), message(1, -2, true)};
+        assertThrows(TelegramDelivery.Unavailable.class,
+                () -> tracker.execute(request, () -> CompletableFuture.completedFuture(batch)));
+        tracker.failed(1, -1, "rejected");
+        var restored = tracker(file);
+        restored.succeeded(-2, message(1, 200, false));
+        assertTrue(restored.ready(), "The rejected item no longer needs reconciliation");
+        assertTrue(restored.statusPrompt().contains(" FAILED "), restored.statusPrompt());
+        assertEquals(1, restored.drainConfirmed().size());
+    }
+
+    @Test void journalPreservesBatchOrderWhenLastItemIsConfirmedFirst() {
+        var tracker = tracker(dir.resolve("ordered.json"));
+        var request = new TdApi.ForwardMessages();
+        request.chatId = 1;
+        request.messageIds = new long[]{10, 20};
+        var batch = new TdApi.Messages();
+        batch.messages = new TdApi.Message[]{message(1, -1, true), message(1, 200, false)};
+        assertThrows(TelegramDelivery.Unavailable.class,
+                () -> tracker.execute(request, () -> CompletableFuture.completedFuture(batch)));
+        tracker.succeeded(-1, message(1, 100, false));
+        String status = tracker.statusPrompt();
+        assertTrue(status.contains("messageId=100") && status.indexOf("messageId=100") < status.indexOf("messageId=200"),
+                status);
+    }
+
+    @Test void storyReconciliationNeverReportsTemporaryIdAsFinal() {
+        var tracker = tracker(dir.resolve("story.json"));
+        var story = new TdApi.Story();
+        story.posterChatId = 22;
+        story.id = 2_000_000_001;
+        story.isBeingPosted = true;
+        assertThrows(TelegramDelivery.Unavailable.class, () -> tracker.execute(new TdApi.PostStory(),
+                () -> CompletableFuture.completedFuture(story)));
+        tracker.reconcile(key -> { throw new AssertionError("not a message"); },
+                key -> CompletableFuture.failedFuture(new it.tdlight.client.TelegramError(
+                        new TdApi.Error(404, "not found"))));
+        assertTrue(tracker.ready());
+        assertTrue(tracker.statusPrompt().contains(" CONFIRMED message_ids=[]"), tracker.statusPrompt());
+    }
+
+    @Test void truncatedDuplicateAndWrongChatBatchCannotClaimFullDelivery() {
+        var request = new TdApi.ForwardMessages();
+        request.chatId = 1;
+        request.messageIds = new long[]{10, 20};
+        var confirmed = message(1, 200, false);
+        for (var returned : List.of(new TdApi.Message[]{confirmed}, new TdApi.Message[]{confirmed, confirmed},
+                new TdApi.Message[]{confirmed, message(2, 300, false)})) {
+            var delivery = tracker(null);
+            var batch = new TdApi.Messages(returned.length, returned);
+            var refused = assertThrows(TelegramDelivery.Unavailable.class,
+                    () -> delivery.execute(request, () -> CompletableFuture.completedFuture(batch)));
+            assertTrue(refused.definitive());
+            assertTrue(delivery.statusPrompt().contains(" FAILED message_ids=[MessageKey[chatId=1, messageId=200]]"));
+            assertEquals(List.of(confirmed), delivery.drainConfirmed());
+            assertTrue(delivery.ready());
+        }
+    }
+
+    @Test void shorterAlbumStaysPartialEvenWhenItsOnlyReturnedPartSucceedsAfterRestart() {
+        var file = dir.resolve("album.json");
+        var delivery = tracker(file);
+        var request = new TdApi.SendMessageAlbum();
+        request.chatId = 1;
+        request.inputMessageContents = new TdApi.InputMessageContent[]{
+                new TdApi.InputMessagePhoto(), new TdApi.InputMessagePhoto()};
+        var batch = new TdApi.Messages(1, new TdApi.Message[]{message(1, -3, true)});
+        assertThrows(TelegramDelivery.Unavailable.class,
+                () -> delivery.execute(request, () -> CompletableFuture.completedFuture(batch)));
+        var restored = tracker(file);
+        assertFalse(restored.ready());
+        restored.succeeded(-3, message(1, 300, false));
+        assertTrue(restored.ready());
+        assertTrue(restored.statusPrompt().contains(" FAILED message_ids=[MessageKey[chatId=1, messageId=300]]"));
+    }
+
+    @Test void impossibleReceiptIsNotConfirmationForThisChat() {
+        for (var invalid : List.of(message(2, 123, false), message(1, 0, false))) {
+            var delivery = tracker(null);
+            var failure = assertThrows(TelegramDelivery.Unavailable.class, () -> delivery.execute(text(1, "hi"),
+                    () -> CompletableFuture.completedFuture(invalid)));
+            assertTrue(failure.getMessage().contains("UNKNOWN"));
+            assertTrue(delivery.drainConfirmed().isEmpty());
+        }
+    }
 }

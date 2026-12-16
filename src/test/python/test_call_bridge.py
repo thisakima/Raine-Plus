@@ -222,6 +222,89 @@ class CallBridgeTests(unittest.TestCase):
             self.assertEqual("у входа", session._transcribe_wav(b"test", {}))
             self.assertEqual("whisper-large-v3-turbo", bridge._stt_working_model)
 
+    def test_interrupted_stream_does_not_speak_or_remember_an_unfinished_word(self):
+        for ending in ("length", "exception", "eof", "error", "malformed"):
+            with self.subTest(ending=ending):
+                class Broken(StreamingResponse):
+                    def iter_lines(self):
+                        yield next(StreamingResponse(["Уже иду. Встре"]).iter_lines())
+                        if ending == "malformed":
+                            yield b'data: {"choices":['
+                            yield from StreamingResponse(["чаемся"]).iter_lines()
+                        if ending == "exception":
+                            raise OSError("network")
+                        if ending == "length":
+                            yield b'data: {"choices":[{"finish_reason":"length"}]}'
+                        if ending == "error":
+                            yield b'data: {"error":{"status":502}}'
+                session = self.session()
+                session.http.post = Mock(return_value=Broken([]))
+                with patch.object(session, "_enqueue_tts") as speak, patch.object(session, "generate_reply") as retry:
+                    self.assertEqual("Уже иду.", session.respond("где ты"))
+                    speak.assert_called_once_with("Уже иду.", session.speech_generation)
+                    retry.assert_not_called()
+                    self.assertEqual("Уже иду.", session.dialog_history[-1]["content"])
+
+    def test_stream_lost_before_speech_falls_back_once(self):
+        class Broken(StreamingResponse):
+            def iter_lines(self):
+                yield next(StreamingResponse(["оборв"]).iter_lines())
+                raise OSError("network")
+        session = self.session()
+        session.http.post = Mock(return_value=Broken([]))
+        with patch.object(session, "_enqueue_tts") as stream, patch.object(session, "generate_reply", return_value="целый ответ"), \
+                patch.object(session, "speak_reply", return_value=True) as speak:
+            self.assertEqual("целый ответ", session.respond("где ты"))
+            stream.assert_not_called()
+            speak.assert_called_once()
+
+    def test_wrong_role_partial_and_error_are_not_replies(self):
+        session = self.session()
+        for bad in [{"finish_reason": "length", "message": {"content": "обрыв"}},
+                    {"message": {"role": "user", "content": "чужие слова"}},
+                    {"message": {"refusal": "blocked", "content": "отказ"}}]:
+            failure = Mock(status_code=200)
+            failure.json.return_value = {"choices": [bad]}
+            good = Mock(status_code=200)
+            good.json.return_value = {"choices": [{"message": {"content": "привет"}}]}
+            session.http.post = Mock(side_effect=[failure, good])
+            with patch.object(bridge, "LLM_KEYS", bridge.KeyRing(["one"])):
+                self.assertEqual("привет", session.generate_reply("привет"))
+
+    def test_audio_completion_uses_transcription_when_cut_off(self):
+        session = self.session()
+        response = Mock(status_code=200)
+        response.json.return_value = {"choices": [{"finish_reason": "length", "message": {"content": "да"}}]}
+        session.http.post = Mock(return_value=response)
+        with patch.object(bridge, "HEARING_MODEL", "gemini"), \
+                patch.object(session, "_transcribe_wav", return_value="да нет") as transcribe:
+            self.assertEqual("да нет", session.transcribe(bytes(960)))
+            transcribe.assert_called_once()
+
+    def test_hearing_key_refusal_pauses_both_paths_until_cooldown_expires(self):
+        for model in ("gemini", "whisper-1"):
+            for status in (200, 402):
+                with self.subTest(model=model, status=status):
+                    session = self.session()
+                    denied = Mock(status_code=status, text="payment required")
+                    denied.json.return_value = {"error": {"type": "insufficient_quota"}}
+                    valid = Mock(status_code=200)
+                    valid.json.return_value = {"choices": [{"message": {"content": "у входа"}}], "text": "у входа"}
+                    session.http.post = Mock(side_effect=[denied, valid])
+                    with patch.object(bridge, "HEARING_MODEL", model), patch.object(session, "send_json") as event, \
+                            patch.object(bridge, "_stt_working_model", None):
+                        self.assertEqual("", session.transcribe(bytes(960)))
+                        self.assertEqual("", session.transcribe(bytes(960)))
+                        self.assertEqual(1, session.http.post.call_count)
+                        event.assert_called_once()
+                        self.assertEqual("call_hearing_failed", event.call_args.args[0]["event"])
+                        session.stt_blocked_until = 0
+                        self.assertEqual("у входа", session.transcribe(bytes(960)))
+                        self.assertFalse(session.stt_failure_reported)
+
+    def test_billing_error_in_choice_uses_error_type(self):
+        self.assertTrue(bridge._embedded_billing_failure({"choices": [{"error": {"type": "insufficient_quota"}}]}))
+
     def test_empty_stream_preserves_interruption_for_fallback(self):
         session = self.session()
         session.interrupted = True
@@ -639,6 +722,46 @@ class CallBridgeTests(unittest.TestCase):
         self.assertEqual([{'who': 'caller', 'text': 'встречаемся у входа?'}], session.turns)
         self.assertEqual('', session.current_bot_text)
         self.assertFalse(session.bot_is_speaking)
+
+    def test_two_successive_interruptions_cancel_both_old_turns(self):
+        session = self.session()
+        session.bot_is_speaking = True
+        session.current_bot_text = 'первая фраза'
+        session.handle_caller_interruption()
+        after_first = session.speech_generation
+        session.transcribe = Mock(side_effect=lambda audio: (
+            session.handle_caller_interruption() or 'вторая фраза'))
+        session.respond = Mock(return_value='')
+        session.process_utterance(b'audio', after_first)
+        self.assertGreater(session.speech_generation, after_first)
+        session.respond.assert_not_called()
+        self.assertEqual([], session.turns)
+
+    def test_interruption_also_drops_frames_waiting_in_the_event_loop(self):
+        session = self.session()
+        session.bot_is_speaking = True
+        session.out_queue.put_nowait(b'x' * bridge.FRAME_BYTES)
+        scheduled = []
+        def schedule(callback, *args):
+            scheduled.append((callback, args))
+            session.out_stop.set()
+        with patch.object(bridge.loop, "call_soon_threadsafe", side_effect=schedule):
+            session._outbound_loop()
+        session.out_stop.clear()
+        session.handle_caller_interruption()
+        with patch.object(bridge, 'rtc') as rtc:
+            for callback, args in scheduled:
+                callback(*args)
+            self.assertEqual(1, len(scheduled))
+            rtc.send_external_frame.assert_not_called()
+
+    def test_interruption_during_prompt_refresh_is_kept_for_the_next_turn(self):
+        session = self.session()
+        session.bot_is_speaking = True
+        session.current_bot_text = 'ещё говорю'
+        session.refresh_prompt_if_stale = session.handle_caller_interruption
+        self.assertEqual('', session.respond('старое'))
+        self.assertIn('ещё говорю', session._user_content('новое'))
 
     def test_new_speech_during_transcription_cancels_old_turn(self):
         session = self.session()

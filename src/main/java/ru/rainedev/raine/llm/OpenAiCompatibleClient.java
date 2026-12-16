@@ -222,6 +222,21 @@ public final class OpenAiCompatibleClient implements LlmClient {
         if (root == null) return;
         JsonNode choice = root.path("choices").path(0);
         JsonNode message = choice.path("message");
+        if (message instanceof ObjectNode object) {
+            // Ряд шлюзов опускает роль. Она понадобится при повторной отправке
+            // истории и сохранении разговора. Явно чужая роль недопустима.
+            if (!object.hasNonNull("role")) object.put("role", "assistant");
+            if (!object.path("refusal").asText("").isBlank()) {
+                // Частичный текст и команды при явном отказе не пригодны даже для памяти.
+                ((ObjectNode) choice).put("finish_reason", "content_filter");
+            }
+            if (!"assistant".equals(object.path("role").textValue())) {
+                throw new LlmFailure(502, "Шлюз вернул ответ с неверной ролью");
+            }
+        }
+        if (choice.hasNonNull("finish_reason") && !choice.get("finish_reason").isTextual()) {
+            throw new LlmFailure(502, "Шлюз вернул некорректную причину завершения ответа");
+        }
         // При обрыве даже имя последнего инструмента может отсутствовать.
         // Сохраняем finish_reason и usage для следующего шага, команды отбрасываем целиком.
         if (ChatResponse.incompleteReason(choice.path("finish_reason").textValue())) {
@@ -239,6 +254,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
                     || (call.has("type") && !"function".equals(call.path("type").textValue()))) {
                 throw new LlmFailure(502, "Шлюз вернул неполные или неоднозначные вызовы инструментов");
             }
+            if (!call.has("type")) ((ObjectNode) call).put("type", "function");
         }
     }
 
@@ -479,8 +495,10 @@ public final class OpenAiCompatibleClient implements LlmClient {
         String response = withKeys(config.baseUrl(), keys, true, "chat/completions", body,
                 Duration.ofSeconds(60), 2);
         try {
-            ChatResponse parsed = mapper.readValue(response, ChatResponse.class);
-            return parsed == null ? "" : parsed.text();
+            JsonNode root = mapper.readTree(response);
+            validateToolBatch(root);
+            ChatResponse parsed = mapper.treeToValue(root, ChatResponse.class);
+            return parsed == null || parsed.truncated() || !parsed.toolCalls().isEmpty() ? "" : parsed.text();
         } catch (IOException e) {
             throw new UncheckedIOException("Не удалось разобрать описание картинки", e);
         }
@@ -605,8 +623,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
                     throw failure;   // смена ключа здесь не поможет
                 }
                 last = failure;
-                log.warn("Ключ #{} из {} отказал ({}): пробую следующий",
-                        index + 1, keys.size(), failure.getMessage());
+                log.warn("Ключ #{} из {} отказал ({})", index + 1, keys.size(), failure.getMessage());
             }
         }
         if (last == null) {
@@ -731,31 +748,36 @@ public final class OpenAiCompatibleClient implements LlmClient {
             return null;
         }
         try {
-            JsonNode root = mapper.readTree(body);
-            JsonNode error = root.path("error");
-            if (error.isMissingNode() || error.isNull() || error.isTextual() && error.asText().isBlank()) {
-                return null;
-            }
-            int status = error.path("status").asInt(0);
-            if (status < 400 || status > 599) {
-                String code = error.path("code").asText("").toLowerCase(java.util.Locale.ROOT);
-                int numericCode = error.path("code").asInt(0);
-                if (numericCode >= 400 && numericCode <= 599) {
-                    status = numericCode;
-                } else if (code.equals("invalid_api_key")) {
-                    status = 401;
-                } else if (code.contains("insufficient_quota")) {
-                    status = 402;
-                } else if (code.contains("rate") || code.contains("overloaded")) {
-                    status = 429;
-                } else {
-                    status = 502;
-                }
-            }
-            return new LlmFailure(status, "Шлюз вернул ошибку в ответе: " + abbreviate(body));
-        } catch (Exception notJson) {
+            return embeddedFailure(mapper.readTree(body));
+        } catch (IOException notJson) {
             return null;
         }
+    }
+
+    /** Одна классификация ошибок шлюза для чата, векторов и распознавания речи. */
+    public static LlmFailure embeddedFailure(JsonNode root) {
+        if (root == null) return null;
+        JsonNode error = root.path("error");
+        if (error.isMissingNode() || error.isNull() || error.isTextual() && error.asText().isBlank()) {
+            error = root.path("choices").path(0).path("error");
+        }
+        if (error.isMissingNode() || error.isNull() || error.isTextual() && error.asText().isBlank()) {
+            return null;
+        }
+        int status = error.path("status").asInt(0);
+        String code = error.path("code").asText("").toLowerCase(java.util.Locale.ROOT);
+        String type = error.path("type").asText("").toLowerCase(java.util.Locale.ROOT);
+        if (code.equals("invalid_api_key") || type.equals("invalid_api_key")) {
+            status = 401;
+        } else if (code.contains("insufficient_quota") || type.equals("insufficient_quota")) {
+            status = 402;
+        } else if (status < 400 || status > 599) {
+            int numericCode = error.path("code").asInt(0);
+            if (numericCode >= 400 && numericCode <= 599) status = numericCode;
+            else if (code.contains("rate_limit") || code.contains("overloaded")) status = 429;
+            else status = 502;
+        }
+        return new LlmFailure(status, "Шлюз вернул ошибку в ответе: " + abbreviate(error.toString()));
     }
 
     static Duration retryDelay(String header, int attempt) {

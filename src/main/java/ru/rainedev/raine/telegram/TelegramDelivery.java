@@ -1,5 +1,6 @@
 package ru.rainedev.raine.telegram;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.tdlight.jni.TdApi;
 import java.nio.file.Files;
@@ -31,7 +32,23 @@ public final class TelegramDelivery {
     public enum Status { PENDING, CONFIRMED, FAILED, UNKNOWN }
     public record MessageKey(long chatId, long messageId) {}
     public record Entry(String id, String kind, long chatId, String fingerprint, long at,
-                        Status status, List<MessageKey> messages) {}
+                        Status status, List<MessageKey> messages,
+                        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean partialFailure,
+                        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<MessageKey> delivered) {
+        public Entry {
+            // Старый журнал не имел отдельного списка уже подтверждённых частей.
+            delivered = delivered == null ? List.of() : List.copyOf(delivered);
+        }
+
+        public Entry(String id, String kind, long chatId, String fingerprint, long at,
+                     Status status, List<MessageKey> messages) {
+            this(id, kind, chatId, fingerprint, at, status, messages, false, List.of());
+        }
+
+        Entry progress(List<MessageKey> waiting, boolean failed, List<MessageKey> confirmed) {
+            return new Entry(id, kind, chatId, fingerprint, at, status, waiting, failed, confirmed);
+        }
+    }
 
     /** Expected refusal, not a model-quality rejection and never a reason to resend. */
     public static final class Unavailable extends IllegalStateException {
@@ -176,21 +193,18 @@ public final class TelegramDelivery {
                     entries.put(e.id(), copy(e, Status.UNKNOWN, e.messages()));
                 }
             }
+            storageFailed = false;
+            journalUnreadable = false;
             // Bind saved temporary IDs before TDLib starts delivering updates.
             for (Entry e : List.copyOf(entries.values())) {
                 if (unresolved(e) && !e.messages().isEmpty()) {
                     List<? extends CompletableFuture<?>> waits = e.kind().equals("PostStory")
-                            ? e.messages().stream().map(this::storyConfirmation).toList()
-                            : e.messages().stream().map(key -> confirmation(key).thenApply(message -> {
-                                message.ifPresent(value -> recordSent(e, value));
-                                return message;
-                            })).toList();
+                            ? e.messages().stream().map(key -> trackStory(e, key)).toList()
+                            : e.messages().stream().map(key -> trackMessage(e, key)).toList();
                     CompletableFuture.allOf(waits.toArray(CompletableFuture[]::new))
                             .whenComplete((ignored, error) -> finish(e.id(), error));
                 }
             }
-            storageFailed = false;
-            journalUnreadable = false;
         } catch (Exception e) {
             storageFailed = true;
             // журнал не прочитан — перезаписывать его пробой нельзя:
@@ -355,7 +369,13 @@ public final class TelegramDelivery {
                         + ". Nothing was submitted; the action is marked FAILED.", true);
             }
         }
-        CompletableFuture<T> completed = submitted.thenCompose(result -> confirmResult(id, result));
+        int expected = switch (request) {
+            case TdApi.ForwardMessages forward when forward.messageIds != null -> forward.messageIds.length;
+            case TdApi.SendMessageAlbum album when album.inputMessageContents != null -> album.inputMessageContents.length;
+            default -> -1;
+        };
+        long destination = chatId(request);
+        CompletableFuture<T> completed = submitted.thenCompose(result -> confirmResult(id, result, destination, expected));
         // This dependent future includes journal bookkeeping before a successful caller returns.
         CompletableFuture<T> recorded = completed.whenComplete((result, error) -> finish(id, error));
         try {
@@ -415,24 +435,30 @@ public final class TelegramDelivery {
             status = e.messages().isEmpty() ? Status.UNKNOWN : Status.PENDING;
             entries.put(id, copy(e, status, e.messages()));
             generation++; // Invalidate the current model turn, even if connectivity never changed.
-            persist();
+            persistInFlight();
         }
         log.warn("Telegram action {}: operation_id={}, kind={}, chat={}", status, id, e.kind(), e.chatId());
         boolean failed = status == Status.FAILED;
         throw new Unavailable("Telegram action " + status + "; operation_id=" + id
                 + (failed
-                    ? ". The action failed; nothing was delivered. Do not resend automatically."
+                    ? ". The action failed. Parts of a batch may still have arrived. Do not resend automatically."
                     : (interrupted ? ". Waiting was interrupted." : ". Confirmation has not arrived within the wait limit.")
                         + " This is NOT proof it was sent or failed. It may still complete. Do not resend or follow up."),
                 failed);
     }
 
-    private <T extends TdApi.Object> CompletableFuture<T> confirmResult(String id, T result) {
+    private <T extends TdApi.Object> CompletableFuture<T> confirmResult(String id, T result,
+                                                                       long destination, int expected) {
         if (result == null) {
             return CompletableFuture.failedFuture(new IllegalStateException("Empty Telegram response"));
         }
         if (result instanceof TdApi.Message message) {
-            return awaitMessages(id, List.of(message)).thenApply(messages -> {
+            if (message.id == 0 || destination != 0 && message.chatId != destination) {
+                // У запроса нет надёжного подтверждения. Не назначаем ему чужой id
+                // и не снимаем блокировку повторной отправки.
+                return CompletableFuture.failedFuture(new IllegalStateException("Invalid Telegram message confirmation"));
+            }
+            return awaitMessages(id, List.of(message), false).thenApply(messages -> {
                 if (messages.isEmpty()) throw new ConfirmedWithoutId();
                 @SuppressWarnings("unchecked") T confirmed = (T) messages.getFirst();
                 return confirmed;
@@ -440,14 +466,21 @@ public final class TelegramDelivery {
         }
         if (result instanceof TdApi.Messages messages) {
             List<TdApi.Message> present = new ArrayList<>();
+            // Бывает и укороченный ответ без null. Дубликат или сообщение
+            // другого чата не подтверждает ещё один элемент запрошенного альбома.
+            var seen = new java.util.HashSet<MessageKey>();
             if (messages.messages != null) {
-                for (TdApi.Message message : messages.messages) if (message != null) present.add(message);
+                for (TdApi.Message message : messages.messages) {
+                    if (message == null || message.id == 0 || destination != 0 && message.chatId != destination) continue;
+                    if (seen.add(new MessageKey(message.chatId, message.id))) present.add(message);
+                }
             }
-            if (messages.messages == null || present.isEmpty() || present.size() != messages.messages.length) {
-                return awaitMessages(id, present).thenCompose(ignored ->
-                        CompletableFuture.failedFuture(new DefinitiveFailure("Forward batch partially failed; do not repeat the batch")));
+            if (messages.messages == null || present.isEmpty() || present.size() != messages.messages.length
+                    || expected >= 0 && present.size() != expected) {
+                return awaitMessages(id, present, true).thenCompose(ignored ->
+                        CompletableFuture.failedFuture(new DefinitiveFailure("Batch confirmation incomplete; do not repeat the batch")));
             }
-            return awaitMessages(id, present).thenApply(confirmed -> {
+            return awaitMessages(id, present, false).thenApply(confirmed -> {
                 if (confirmed.size() != present.size()) throw new ConfirmedWithoutId();
                 messages.messages = confirmed.toArray(TdApi.Message[]::new);
                 return result;
@@ -464,8 +497,8 @@ public final class TelegramDelivery {
                             new Unavailable("Telegram action outcome lost from the journal; operation_id=" + id));
                 }
                 entries.put(id, copy(entry, entry.status(), List.of(key)));
-                persist();
-                return storyConfirmation(key).thenApply(confirmed -> {
+                persistInFlight();
+                return trackStory(entry, key).thenApply(confirmed -> {
                     @SuppressWarnings("unchecked") T value = (T) confirmed;
                     return value;
                 });
@@ -474,7 +507,8 @@ public final class TelegramDelivery {
         return CompletableFuture.completedFuture(result);
     }
 
-    private synchronized CompletableFuture<List<TdApi.Message>> awaitMessages(String id, List<TdApi.Message> messages) {
+    private synchronized CompletableFuture<List<TdApi.Message>> awaitMessages(String id, List<TdApi.Message> messages,
+                                                                                 boolean incompleteBatch) {
         List<MessageKey> keys = messages.stream()
                 .filter(m -> m.sendingState instanceof TdApi.MessageSendingStatePending)
                 .map(m -> new MessageKey(m.chatId, m.id)).toList();
@@ -483,17 +517,18 @@ public final class TelegramDelivery {
             return CompletableFuture.failedFuture(
                     new Unavailable("Telegram action outcome lost from the journal; operation_id=" + id));
         }
-        entries.put(id, copy(entry, entry.status(), keys));
-        persist();
+        boolean failed = incompleteBatch || messages.stream()
+                .anyMatch(m -> m.sendingState instanceof TdApi.MessageSendingStateFailed);
+        var delivered = messages.stream().filter(m -> m.sendingState == null)
+                .map(m -> new MessageKey(m.chatId, m.id)).toList();
+        entries.put(id, entry.progress(keys, failed, delivered));
+        if (!keys.isEmpty()) persistInFlight();
         List<CompletableFuture<Optional<TdApi.Message>>> waits = new ArrayList<>();
         for (TdApi.Message message : messages) {
             if (message.sendingState instanceof TdApi.MessageSendingStateFailed) {
                 waits.add(CompletableFuture.failedFuture(new DefinitiveFailure("Message sending failed")));
             } else if (message.sendingState instanceof TdApi.MessageSendingStatePending) {
-                waits.add(confirmation(new MessageKey(message.chatId, message.id)).thenApply(confirmed -> {
-                    confirmed.ifPresent(value -> recordSent(entry, value));
-                    return confirmed;
-                }));
+                waits.add(trackMessage(entry, new MessageKey(message.chatId, message.id)));
             } else {
                 recordSent(entry, message);
                 waits.add(CompletableFuture.completedFuture(Optional.of(message)));
@@ -501,18 +536,55 @@ public final class TelegramDelivery {
         }
         return CompletableFuture.allOf(waits.toArray(CompletableFuture[]::new))
                 .thenApply(ignored -> {
-                    List<TdApi.Message> confirmed = waits.stream().map(CompletableFuture::join)
-                            .flatMap(Optional::stream).toList();
-                    synchronized (this) {
-                        Entry latest = entries.get(id);
-                        if (latest != null) {
-                            entries.put(id, copy(latest, latest.status(), confirmed.stream()
-                                    .map(m -> new MessageKey(m.chatId, m.id)).toList()));
-                            persist();
+                    var confirmed = waits.stream().map(CompletableFuture::join).flatMap(Optional::stream).toList();
+                    // Порядок альбома задаёт запрос, а не скорость загрузки каждого файла.
+                    if (confirmed.size() > 1) {
+                        var ordered = confirmed.stream().map(m -> new MessageKey(m.chatId, m.id)).toList();
+                        synchronized (this) {
+                            entries.computeIfPresent(id, (key, current) ->
+                                    current.progress(current.messages(), current.partialFailure(), ordered));
                         }
                     }
                     return confirmed;
                 });
+    }
+
+    /** Запрос уже ушёл. Сбой записи блокирует новые отправки, но ожидание ответа
+     *  необходимо установить даже в этом случае. retryJournal запишет актуальный итог. */
+    private void persistInFlight() {
+        try {
+            persist();
+        } catch (Unavailable error) {
+            log.warn("Не удалось записать промежуточный статус доставки: {}", error.getMessage());
+        }
+    }
+
+    private CompletableFuture<Optional<TdApi.Message>> trackMessage(Entry entry, MessageKey key) {
+        return confirmation(key).whenComplete((message, error) -> {
+            TdApi.Message sent = message == null ? null : message.orElse(null);
+            if (sent != null) recordSent(entry, sent);
+            settled(entry.id(), key, sent == null ? null : new MessageKey(sent.chatId, sent.id), error);
+        });
+    }
+
+    private CompletableFuture<TdApi.Story> trackStory(Entry entry, MessageKey key) {
+        return storyConfirmation(key).whenComplete((story, error) -> settled(entry.id(), key,
+                story == null ? null : new MessageKey(story.posterChatId, story.id), error));
+    }
+
+    /** Для незавершённой пачки сохраняем только оставшиеся ожидания и известные
+     *  результаты. После рестарта отказ одной части не превращается в успех всей пачки. */
+    private synchronized void settled(String id, MessageKey key, MessageKey confirmed, Throwable error) {
+        Entry entry = entries.get(id);
+        if (entry == null || !unresolved(entry) || !entry.messages().contains(key)) return;
+        var waiting = new ArrayList<>(entry.messages());
+        waiting.remove(key);
+        var delivered = new ArrayList<>(entry.delivered());
+        if (confirmed != null) delivered.add(confirmed);
+        boolean failed = error != null && !(error instanceof ConfirmedWithoutId);
+        entries.put(id, entry.progress(List.copyOf(waiting), entry.partialFailure() || failed, delivered));
+        // Последнюю часть вместе с итогом атомарно запишет finish().
+        if (!waiting.isEmpty()) persistInFlight();
     }
 
     private static boolean isTemporaryMessageId(long id) {
@@ -593,8 +665,9 @@ public final class TelegramDelivery {
                 || root instanceof it.tdlight.client.TelegramError api && api.getErrorCode() > 0 && api.getErrorCode() < 500;
         Status status = root == null || root instanceof ConfirmedWithoutId
                 ? Status.CONFIRMED : rejected ? Status.FAILED : Status.UNKNOWN;
+        if (status == Status.CONFIRMED && e.partialFailure()) status = Status.FAILED;
         if (status == Status.UNKNOWN) generation++;
-        entries.put(id, copy(e, status, e.messages()));
+        entries.put(id, copy(e, status, status == Status.UNKNOWN ? e.messages() : e.delivered()));
         persist();
         log.info("Telegram action {}: operation_id={}, kind={}, chat={}", status, id, e.kind(), e.chatId());
     }
@@ -702,22 +775,10 @@ public final class TelegramDelivery {
 
     /** История: временный id заменён серверным, значит публикация состоялась. */
     private synchronized void markStoryConfirmed(MessageKey key) {
-        boolean changed = false;
-        for (Entry entry : List.copyOf(entries.values())) {
-            if (unresolved(entry) && entry.kind().equals("PostStory") && entry.messages().contains(key)) {
-                entries.put(entry.id(), copy(entry, Status.CONFIRMED, entry.messages()));
-                changed = true;
-            }
-        }
-        if (changed) {
-            persist();
-        }
-        // Ожидание подтверждения будим ошибкой: null вместо Story caller
-        // принял бы за успешный ответ и упал бы на NPE.
-        CompletableFuture<TdApi.Story> wait = stories.remove(key);
-        if (wait != null) {
-            wait.completeExceptionally(new DefinitiveFailure("temporary story id was replaced by a server id"));
-        }
+        // Объект истории не вернулся. Завершаем обычную цепочку, не выдавая
+        // заменённый временный id за окончательный и не возвращая null вызывающему.
+        var wait = stories.remove(key);
+        if (wait != null) wait.completeExceptionally(new ConfirmedWithoutId());
     }
 
     public synchronized String statusPrompt() {
@@ -727,8 +788,9 @@ public final class TelegramDelivery {
             text.append("[Telegram outage] ").append(outage).append('\n');
         }
         if (!ready()) {
-            text.append("[Telegram outage] Telegram is NOT reachable right now. Nothing can be sent, "
-                    + "and anything not confirmed did not happen — do not write in your diary that you "
+            text.append("[Telegram outage] Telegram is NOT reachable right now. Nothing can be sent. "
+                    + "Actions refused before submission did not happen. Earlier unconfirmed actions may still "
+                    + "complete. Do not write in your diary that you "
                     + "talked to anyone while offline. Think, take photos, write about the day itself. "
                     + "When the connection comes back you will see fresh messages and can answer them then.\n");
         }
@@ -737,7 +799,12 @@ public final class TelegramDelivery {
         var recent = new ArrayList<>(entries.values());
         for (Entry e : recent.subList(Math.max(0, recent.size() - 20), recent.size())) {
             text.append(e.id()).append(' ').append(e.kind()).append(" chat=").append(e.chatId())
-                    .append(' ').append(e.status()).append(" message_ids=").append(e.messages()).append('\n');
+                    .append(' ').append(e.status()).append(" message_ids=").append(e.messages());
+            if (!e.delivered().isEmpty()) text.append(" confirmed_parts=").append(e.delivered());
+            if (e.status() == Status.FAILED && !e.messages().isEmpty()) {
+                text.append(" (partial delivery, do not repeat the batch)");
+            }
+            text.append('\n');
         }
         return text.toString();
     }
@@ -775,6 +842,10 @@ public final class TelegramDelivery {
 
     private static boolean unresolved(Entry e) { return e.status() == Status.PENDING || e.status() == Status.UNKNOWN; }
     private static Entry copy(Entry e, Status status, List<MessageKey> keys) {
+        if (status == Status.UNKNOWN || status == Status.PENDING) {
+            return new Entry(e.id(), e.kind(), e.chatId(), e.fingerprint(), e.at(), status, keys,
+                    e.partialFailure(), e.delivered());
+        }
         return new Entry(e.id(), e.kind(), e.chatId(), e.fingerprint(), e.at(), status, keys);
     }
 

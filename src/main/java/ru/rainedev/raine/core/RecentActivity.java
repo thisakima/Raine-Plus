@@ -315,6 +315,11 @@ final class RecentActivity {
             case "camoufox_type" -> result.startsWith("Введено:");
             case "post_story" -> result.startsWith("Story posted: ") || result.startsWith("Video story posted: ");
             case "send_album" -> result.startsWith("Album sent; message_ids=");
+            case "send_live_location" -> result.startsWith("Live location shared for ");
+            case "stop_live_location" -> result.startsWith("Live location stopped.");
+            case "open_chat_by_id" -> !result.startsWith("Choose one chat to open")
+                    && !result.startsWith("There is no chat with id ");
+            case "leave_on_read" -> result.contains(" Reminder set for ");
             case "take_photo" -> result.startsWith("Photo generation started.");
             case "record_audio" -> result.startsWith("Voice message recorded.");
             case "comment_on_post" -> result.startsWith("Comment posted under the post in ");

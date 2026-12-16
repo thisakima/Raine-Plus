@@ -138,4 +138,30 @@ class WorkingMemoryTest {
 
         assertEquals(0, llm.chatCalls);
     }
+
+    @Test void manualEditWhileTheModelIsThinkingMustBeIncluded(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("notes");
+        Files.writeString(file, "первый вариант");
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var model = new ru.rainedev.raine.llm.LlmClient() {
+            public String modelName() { return "test"; }
+            public double[] embedding(String input) { throw new UnsupportedOperationException(); }
+            public ChatResponse chat(String system, List<Message> history, com.fasterxml.jackson.databind.JsonNode tools) {
+                String updated = "потерянная правка";
+                if (calls.incrementAndGet() == 1) {
+                    try { Files.writeString(file, "ручная правка"); }
+                    catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+                } else {
+                    assertTrue(history.getLast().content().contains("ручная правка"));
+                    updated = "ручная правка и новые сведения";
+                }
+                return new ChatResponse("id", "test",
+                        List.of(new ChatResponse.Choice(0, Message.assistant(updated), "stop")), null);
+            }
+        };
+        var memory = new WorkingMemory(file, model, "Test");
+        assertTrue(memory.update("system", List.of(Message.user("новые сведения"))));
+        assertEquals(2, calls.get());
+        assertEquals("ручная правка и новые сведения", memory.read());
+    }
 }

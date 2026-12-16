@@ -59,11 +59,37 @@ public final class PendingConversations {
         }
     }
 
+    // Содержимое остаётся обычным массивом сообщений. Атомарное переименование
+    // позволяет после перезапуска продолжить с дневника, не меняя свежие заметки.
+    private static final String NOTES_SAVED = ".notes-saved.json";
+
+    boolean notesSaved(Path file) {
+        return file.getFileName().toString().endsWith(NOTES_SAVED);
+    }
+
+    Path markNotesSaved(Path file) {
+        if (file == null || notesSaved(file)) return file;
+        String name = file.getFileName().toString();
+        Path marked = file.resolveSibling(name.substring(0, name.length() - ".json".length()) + NOTES_SAVED);
+        try {
+            // Оба имени в одном каталоге. Чужую запись с таким именем не заменяем.
+            return Files.move(file, marked);
+        } catch (IOException failure) {
+            log.warn("Не удалось отметить обновление заметок для {}: {}", name, failure.getMessage());
+            return file;
+        }
+    }
+
     public void keepFailure(String notification, List<Message> context, String reason) {
         keepFailure(notification, context, reason, true, false);
     }
 
     public Path keepFailure(String notification, List<Message> context, String reason, boolean ownText, boolean impulse) {
+        return keepFailure(notification, context, reason, ownText, impulse, null);
+    }
+
+    public Path keepFailure(String notification, List<Message> context, String reason, boolean ownText,
+                            boolean impulse, ReplyReminder reminder) {
         try {
             Path file = dir.resolve("failed-notifications").resolve(System.currentTimeMillis()
                     + "-" + java.util.UUID.randomUUID() + ".json");
@@ -72,6 +98,7 @@ public final class PendingConversations {
             data.put("reason", reason);
             data.put("ownText", ownText);
             data.put("impulse", impulse);
+            if (reminder != null) data.set("reminder", MAPPER.valueToTree(reminder));
             data.set("context", MAPPER.valueToTree(context));
             ru.rainedev.raine.storage.AtomicFiles.writeString(file,
                     MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(data));
@@ -84,7 +111,7 @@ public final class PendingConversations {
 
     /** Одно несостоявшееся уведомление как оно легло на диск. */
     public record FailedNotification(String notification, String reason, List<Message> context,
-                                     boolean ownText, boolean impulse) {}
+                                     boolean ownText, boolean impulse, ReplyReminder reminder) {}
 
     /**
      * Необработанные уведомления, самое давнее первым. Раньше папку
@@ -132,12 +159,21 @@ public final class PendingConversations {
                     file.getFileName(), e.getMessage());
             context = java.util.List.of();
         }
+        ReplyReminder reminder = null;
+        if (node.hasNonNull("reminder")) {
+            try {
+                reminder = MAPPER.convertValue(node.get("reminder"), ReplyReminder.class);
+            } catch (IllegalArgumentException e) {
+                log.warn("Повреждена ссылка на напоминание в {}", file.getFileName());
+                return java.util.Optional.empty();
+            }
+        }
         return java.util.Optional.of(new FailedNotification(
                 node.get("notification").asText(""),
                 node.path("reason").asText(""),
                 context == null ? List.of() : context.stream()
                         .filter(message -> message != null && message.role() != null).toList(),
-                node.path("ownText").asBoolean(true), node.path("impulse").asBoolean(false)));
+                node.path("ownText").asBoolean(true), node.path("impulse").asBoolean(false), reminder));
     }
 
     /** @return отложенное, самое давнее первым */

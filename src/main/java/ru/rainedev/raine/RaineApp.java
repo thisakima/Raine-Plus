@@ -20,6 +20,7 @@ import ru.rainedev.raine.memory.Diary;
 import ru.rainedev.raine.memory.DiaryMemory;
 import ru.rainedev.raine.memory.DiaryWriter;
 import ru.rainedev.raine.memory.Recall;
+import ru.rainedev.raine.memory.ReplyReminder;
 import ru.rainedev.raine.memory.WorkingMemory;
 import ru.rainedev.raine.phone.ChatKind;
 import ru.rainedev.raine.phone.ChatScreen;
@@ -63,16 +64,8 @@ public final class RaineApp implements AutoCloseable {
      *  иначе — тот же клиент, что и у главной модели. Пустая vision_model →
      *  главная модель (нативное зрение). */
     private ru.rainedev.raine.llm.LlmClient visionProviderClient(ru.rainedev.raine.config.Config config) {
-        var vision = config.vision();
-        var llm = config.llm();
-        if (vision.baseUrl().isBlank() && vision.apiKey().isBlank()) {
-            return llmClient; // тот же провайдер: главная модель видит сама
-        }
-        var visionLlm = new ru.rainedev.raine.config.Config.Llm(
-                vision.baseUrl().isBlank() ? llm.baseUrl() : vision.baseUrl(),
-                vision.model().isBlank() ? llm.model() : vision.model(),
-                vision.apiKey().isBlank() ? llm.apiKey() : vision.apiKey(),
-                llm.temperature());
+        var visionLlm = config.vision().provider(config.llm());
+        if (visionLlm == config.llm()) return llmClient;
         return new ru.rainedev.raine.llm.OpenAiCompatibleClient(visionLlm, config.embedding());
     }
 
@@ -636,9 +629,6 @@ public final class RaineApp implements AutoCloseable {
         always.add(tools.availableGifts());
         always.add(tools.sendGift());
         always.add(tools.starBalance());
-        // живая геолокация и анимированная аватарка
-        always.add(tools.sendLiveLocation());
-        always.add(tools.stopLiveLocation());
         always.add(tools.setAnimatedPhoto());
         // гифки: сохранять чужие и отправлять свои — как со стикерами
         always.add(tools.gifList());
@@ -885,6 +875,7 @@ public final class RaineApp implements AutoCloseable {
         });
         loop.onNotificationHandled(n -> pending.done(n.pendingFile()));
         loop.recoverNotifications(failedNotifications);
+        loop.currentReminder(reminder -> reminder.current(deferredReplies, pendingReplies));
 
         // «прочитала, вернусь позже» и обещания из её же слов реально
         // возвращаются: код не решает за неё, когда отвечать, — он лишь
@@ -942,15 +933,17 @@ public final class RaineApp implements AutoCloseable {
                 String title = ru.rainedev.raine.phone.ControlMarkers.attr(entry.title());
                 String why = entry.trigger().isBlank() ? ""
                         : " (" + ru.rainedev.raine.phone.ControlMarkers.attr(entry.trigger()) + ")";
-                due.add(new Notification(
+                due.add(Notification.reminder(
                         "You saved " + title + " (chat_id=" + entry.chatId()
-                                + ") for later" + why + ". The reminder is due."));
+                                + ") for later" + why + ". The reminder is due.",
+                        new ReplyReminder(ReplyReminder.Kind.DEFERRED, entry.chatId(), entry.atMillis())));
             }
             return due;
         });
         // Внутренняя жизнь — отдельно от Telegram-канала: работает и без сети.
         // Порывы (вспомнилось/захотелось) и отложенные вкладки — её голова,
         // не мессенджер. Решение по каждому — всегда её.
+        long unansweredDelay = java.time.Duration.ofHours(3).toMillis();
         loop.innerLife(() -> {
             List<Notification> due = new java.util.ArrayList<>();
             // вкладки, к которым она сама хотела вернуться
@@ -967,15 +960,16 @@ public final class RaineApp implements AutoCloseable {
             }
             // «написала и не дождалась ответа»: живой человек через несколько
             // часов замечает, что ему не ответили. Дальше — её решение
-            for (ru.rainedev.raine.memory.PendingReplies.Entry entry : pendingReplies.stale(3 * 3600_000L)) {
-                String title = entry.title().isBlank() ? ("chat_id=" + entry.chatId())
+            for (ru.rainedev.raine.memory.PendingReplies.Entry entry : pendingReplies.stale(unansweredDelay)) {
+                String title = entry.title().isBlank() ? "this person"
                         : ru.rainedev.raine.phone.ControlMarkers.attr(entry.title());
                 // молчание в ответ на её сообщение всегда оставляет осадок:
                 // «а вдруг я ляпнула что-то не то». Это не обида на человека,
                 // это её собственная тревога — поэтому не #feel, а погода.
                 if (disposition != null) disposition.ignored();
-                due.add(new Notification(
-                        "You sent the last message to " + title + " a few hours ago."));
+                due.add(Notification.reminder(
+                        "You sent the last message to " + title + " (chat_id=" + entry.chatId() + ") a few hours ago.",
+                        new ReplyReminder(ReplyReminder.Kind.UNANSWERED, entry.chatId(), entry.atMillis())));
             }
             // то, что всплывает в голове само: код подбрасывает материал,
             // решение — всегда её
@@ -988,7 +982,7 @@ public final class RaineApp implements AutoCloseable {
                 var night = rest.night();
                 var untilMorning = rest.untilPlannedWake();
                 if (night != null && night.hasPlan() && untilMorning.isPresent()
-                        && !rest.isResting() && bedtimeReminderFor(night.bedtime().toLocalDate())) {
+                        && !rest.isResting() && bedtimeReminderFor(night.plannedFor())) {
                     long left = untilMorning.get().toMinutes();
                     due.add(new Notification(
                             "It's " + java.time.LocalTime.now().withSecond(0).withNano(0)
@@ -1024,7 +1018,11 @@ public final class RaineApp implements AutoCloseable {
             long impulse = innerLife.millisUntilNext();
             // порыв умеет будить: wait не прячет мысль до конца паузы,
             // а созревшая мысль сокращает тишину сама
-            return Math.min(deferred, Math.min(replies, impulse));
+            long unanswered = pendingReplies.millisUntilNext(unansweredDelay);
+            var night = rest == null ? null : rest.night();
+            long bedtime = night == null || rest.isResting()
+                    ? Long.MAX_VALUE : night.millisUntilBedtime(bedtimeRemindedFor);
+            return Math.min(Math.min(deferred, replies), Math.min(impulse, Math.min(unanswered, bedtime)));
         });
         tools.deferredTabs(deferredTabs);
         // возможности в контексте момента: стикеры/голос/реакции не забываются
@@ -2778,6 +2776,7 @@ public final class RaineApp implements AutoCloseable {
                             ru.rainedev.raine.phone.ControlMarkers.attr(doc.document.fileName), 40) + ")";
             case TdApi.MessagePoll ignored -> "a poll";
             case TdApi.MessageLocation ignored -> "a location";
+            case TdApi.MessageLiveLocation ignored -> "a live location";
             case TdApi.MessageVenue ignored -> "a location";
             case TdApi.MessageAudio ignored -> "an audio track";
             case null, default -> "";

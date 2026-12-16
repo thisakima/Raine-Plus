@@ -45,4 +45,16 @@ class LlmKeysTest {
         assertEquals(List.of("a", "b"),
                 new Config.Embedding("http://example.invalid", "a,b", "model").apiKeys());
     }
+
+    @Test void separateVisionProviderNeverInheritsBackupKeys() {
+        var main = new Config.Llm("https://main.invalid", "chat", "one,two", 0.3);
+        var separate = new Config.Vision(true, "vision", "", "https://vision.invalid", "", null);
+        assertEquals(List.of("one"), separate.provider(main).apiKeys());
+        assertEquals("vision", separate.provider(main).model());
+        assertEquals("https://vision.invalid", separate.provider(main).baseUrl());
+        var shared = new Config.Vision(true, "", "", "", "", null);
+        assertEquals(List.of("one", "two"), shared.provider(main).apiKeys());
+        var own = new Config.Vision(true, "", "", "", "own", null);
+        assertEquals(List.of("own"), own.provider(main).apiKeys());
+    }
 }

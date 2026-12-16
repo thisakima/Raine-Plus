@@ -173,24 +173,16 @@ public final class VoiceGenerator {
     /** Хвост длиннее недели удаляем: голосовые — расходник, а не архив. */
     private static final java.time.Duration KEEP = java.time.Duration.ofDays(7);
 
-    private void prune() {
+    private static final java.util.regex.Pattern VOICE_FILE =
+            java.util.regex.Pattern.compile("([0-9]{13})(?:-[a-f0-9]{8})?\\.ogg");
+
+    void prune() {
         try (var files = java.nio.file.Files.list(directory)) {
             long cutoff = System.currentTimeMillis() - KEEP.toMillis();
-            files.filter(java.nio.file.Files::isRegularFile)
+            files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
                     .filter(p -> {
-                        String name = p.getFileName().toString();
-                        if (!name.endsWith(".ogg")) return false;
-                        // имя — «<время>-<случайный хвост>.ogg»; старые записи
-                        // были просто «<время>.ogg». Время читаем до первого
-                        // дефиса, иначе новые файлы не подчищались бы никогда
-                        String stamp = name.substring(0, name.length() - 4);
-                        int dash = stamp.indexOf('-');
-                        if (dash > 0) stamp = stamp.substring(0, dash);
-                        try {
-                            return Long.parseLong(stamp) < cutoff;
-                        } catch (NumberFormatException e) {
-                            return false;
-                        }
+                        var match = VOICE_FILE.matcher(p.getFileName().toString());
+                        return match.matches() && Long.parseLong(match.group(1)) < cutoff;
                     })
                     .forEach(p -> {
                         try { java.nio.file.Files.deleteIfExists(p); } catch (IOException ignored) {}

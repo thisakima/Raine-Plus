@@ -299,7 +299,9 @@ public final class MemeLibrary {
         try (var files = Files.list(dir)) {
             var names = files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
                     .map(p -> p.getFileName().toString())
-                    .filter(name -> !name.startsWith(".") && !name.equals("index.txt"))
+                    // Вручную добавленные заметки и копии индекса не входят в коробку.
+                    .filter(name -> !name.startsWith(".") && name.matches(
+                            "(?i).+\\.(?:jpg|jpeg|png|gif|webp|mp4|webm|mov|mkv|avif|tgs)"))
                     .toList();
             if (entries.isEmpty() && !names.isEmpty()) {
                 log.warn("Индекс мемов пуст, а файлов {} — не трогаю их: возможно, индекс обрезан", names.size());

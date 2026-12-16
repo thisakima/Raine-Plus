@@ -74,18 +74,26 @@ public final class Transcript {
      * на уведомление без подрезки каталог рос бесконечно годами.
      */
     private static final int MAX_TRANSCRIPTS = 400;
+    // Имена до добавления случайного суффикса тоже принадлежат Raine.
+    private static final java.util.regex.Pattern GENERATED = java.util.regex.Pattern.compile(
+            "[0-9]{8}-[0-9]{6}-[0-9]{3}(?:-[a-f0-9]{8})?[.](?:0request|1response)[.]json");
+
+    private static boolean generated(Path path) {
+        return GENERATED.matcher(path.getFileName().toString()).matches()
+                && Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
 
     private static void trim(Path dir) {
         try (var files = Files.list(dir)) {
             // сироты: JVM умер между записью request и response — у пары нет
             // request-половины, trim её не видел, а response копился бы вечно.
             // Отдельный проход: стрим из try-with-resources одноразовый.
-            files.filter(Files::isRegularFile)
+            files.filter(Transcript::generated)
                     .filter(p -> p.getFileName().toString().endsWith(".1response.json"))
                     .forEach(orphan -> {
                         String name = orphan.getFileName().toString()
                                 .replace(".1response.json", ".0request.json");
-                        if (!Files.exists(dir.resolve(name))) {
+                        if (Files.notExists(dir.resolve(name), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                             try {
                                 Files.deleteIfExists(orphan);
                             } catch (IOException ignored) {
@@ -96,7 +104,7 @@ public final class Transcript {
             log.debug("Не удалось подрезать журнал разговоров: {}", e.getMessage());
         }
         try (var files = Files.list(dir)) {
-            var sorted = files.filter(Files::isRegularFile)
+            var sorted = files.filter(Transcript::generated)
                     .filter(p -> p.getFileName().toString().endsWith(".0request.json"))
                     .sorted()
                     .toList();
@@ -104,7 +112,8 @@ public final class Transcript {
             for (int i = 0; i < extra; i++) {
                 String name = sorted.get(i).getFileName().toString().replace(".0request.json", "");
                 Files.deleteIfExists(dir.resolve(name + ".0request.json"));
-                Files.deleteIfExists(dir.resolve(name + ".1response.json"));
+                Path response = dir.resolve(name + ".1response.json");
+                if (generated(response)) Files.deleteIfExists(response);
             }
         } catch (IOException | RuntimeException e) {
             log.debug("Не удалось подрезать журнал разговоров: {}", e.getMessage());

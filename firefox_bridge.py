@@ -411,7 +411,11 @@ def page_raw():
             active = [pg for pg in pages if pg.url not in ("about:blank", "")]
             # Если текущая вкладка закрыта, а реальные страницы остались —
             # подхватываем одну из них, а не открываем пустую поверх.
-            current_page = active[0] if active else (pages[0] if pages else context.new_page())
+            target = active[0] if active else (pages[0] if pages else context.new_page())
+            if len(pages) > 1:
+                target.bring_to_front()
+            current_page = target
+            _mouse_state["known"] = False
         return current_page
 
 def page():
@@ -442,6 +446,22 @@ def b64(data):
 
 # ────────────────────────── команды ──────────────────────────
 
+_C0_CHARS = "".join(chr(code) for code in range(0x21)) + "\x7f"
+
+
+def _forbidden_scheme(url):
+    """Схема после нормализации так, как её нормализует сам URL-парсер.
+
+    Проверять сырую строку нельзя: и Firefox, и Python-парсер вырезают табы и
+    переводы строк где угодно, а ведущие C0-символы — по краям. Поэтому
+    «file\\n:///etc/passwd» и «java\\tscript:...» — это настоящие file: и
+    javascript:, мимо запрета сырым regex они проходили.
+    """
+    probe = url.replace("\t", "").replace("\r", "").replace("\n", "")
+    probe = probe.strip(_C0_CHARS)
+    return _re.match(r"(?i)^(file|view-source|javascript):", probe) is not None
+
+
 def _with_scheme(url):
     """Дополнить схему адреса; слова без адреса уходят в поиск.
 
@@ -450,7 +470,7 @@ def _with_scheme(url):
     схемы без «//» иначе превращались в https://about:blank и навигация падала.
     """
     url = url.strip()
-    if _re.match(r"(?i)^(file|view-source|javascript):", url):
+    if _forbidden_scheme(url):
         raise ValueError("browser navigation to local or script URLs is disabled")
     if url.startswith("//"):
         return "https:" + url
@@ -632,34 +652,30 @@ def cmd_drag(req):
     # водить мышью вслепую. Поэтому бюджет времени на весь жест.
     deadline = time.monotonic() + GESTURE_BUDGET_SECONDS
     p.mouse.move(pts[0]["x"], pts[0]["y"])
+    _mouse_state.update({"x": pts[0]["x"], "y": pts[0]["y"], "known": True})
     p.mouse.down()
-    # где курсор остановился на самом деле: жест может оборваться по бюджету
-    # на промежуточной точке, и записывать последнюю было бы враньём
-    last = pts[0]
     # кнопка обязана вернуться при любом сбое посреди drag: оставленная
     # зажатой, она превращает все последующие клики в drag до перезапуска
     try:
         for i, pt in enumerate(pts[1:], start=1):
-            if time.monotonic() > deadline:
-                p.mouse.move(pt["x"], pt["y"])
-                last = pt
-                break
             prev = pts[i - 1]
             # шаг интерполяции от расстояния текущего сегмента (не от первой точки),
             # иначе длинный первый сегмент превращает короткий второй в сотни микрошагов
             dist = max(abs(pt["x"] - prev["x"]), abs(pt["y"] - prev["y"]))
             steps = min(120, max(3, int(dist / 6)))
             for s in range(1, steps + 1):
+                if time.monotonic() >= deadline:
+                    return {"error": "Истекло время, перетаскивание прервано. Проверь экран.",
+                            "points": i}
                 t = s / steps
-                p.mouse.move(prev["x"] + (pt["x"] - prev["x"]) * t,
-                             prev["y"] + (pt["y"] - prev["y"]) * t)
+                x = prev["x"] + (pt["x"] - prev["x"]) * t
+                y = prev["y"] + (pt["y"] - prev["y"]) * t
+                p.mouse.move(x, y)
+                _mouse_state.update(x=x, y=y)
             time.sleep(0.12)
-            last = pt
+            _mouse_state.update(x=pt["x"], y=pt["y"])
     finally:
         p.mouse.up()
-    # курсор остался в последней достигнутой точке: иначе следующий scroll/move
-    # начнёт с устаревшей позиции и уведёт колесо в чужой контейнер
-    _mouse_state.update({"x": last["x"], "y": last["y"], "known": True})
     return {"ok": True}
 
 
@@ -678,10 +694,10 @@ def cmd_draw(req):
     if len(pts) < 2:
         raise ValueError("draw требует минимум две точки")
     # Каждая точка — до 300 шагов по 8 мс, всё на единственном потоке моста.
-    # Тысячи точек замораживали бы браузер на минуты: режем до разумного.
+    # Нельзя молча отбросить хвост и подтвердить весь штрих.
     MAX_DRAW_POINTS = 400
     if len(pts) > MAX_DRAW_POINTS:
-        pts = pts[:MAX_DRAW_POINTS]
+        raise ValueError(f"не больше {MAX_DRAW_POINTS} точек за один штрих")
     if req.get("space") == "window":
         chrome = window_chrome_height()
         pts = [{**pt, "y": pt["y"] - chrome} for pt in pts]
@@ -692,34 +708,34 @@ def cmd_draw(req):
     deadline = time.monotonic() + GESTURE_BUDGET_SECONDS
     # точный старт: курсор обязан стоять в первой точке до нажатия
     p.mouse.move(pts[0]["x"], pts[0]["y"])
+    _mouse_state.update({"x": pts[0]["x"], "y": pts[0]["y"], "known": True})
     p.mouse.down()
-    last = pts[0]   # фактическое положение пера — жест может оборваться по бюджету
     try:
         time.sleep(0.06)   # перо коснулось: прижать до ведения, как кисть
         for i, pt in enumerate(pts[1:], start=1):
-            if time.monotonic() > deadline:
-                p.mouse.move(pt["x"], pt["y"])
-                last = pt
-                break
             prev = pts[i - 1]
             dist = max(abs(pt["x"] - prev["x"]), abs(pt["y"] - prev["y"]))
             # мельче, чем в drag: линия не должна состоять из заметных углов
             steps = max(4, min(300, int(dist / 3)))
             for s in range(1, steps + 1):
+                if time.monotonic() >= deadline:
+                    return {"error": "Истекло время, рисование прервано. Проверь экран.",
+                            "points": i}
                 t = s / steps
                 # сглаживание на входе/выходе сегмента — рука не стартует рывком
                 eased = 0.5 - 0.5 * math.cos(math.pi * t)
                 # лёгкое дрожание, как у живой руки
                 jitter = 1.2
-                p.mouse.move(prev["x"] + (pt["x"] - prev["x"]) * eased + _drawrandom.uniform(-jitter, jitter),
-                             prev["y"] + (pt["y"] - prev["y"]) * eased + _drawrandom.uniform(-jitter, jitter))
+                x = prev["x"] + (pt["x"] - prev["x"]) * eased + _drawrandom.uniform(-jitter, jitter)
+                y = prev["y"] + (pt["y"] - prev["y"]) * eased + _drawrandom.uniform(-jitter, jitter)
+                p.mouse.move(x, y)
+                _mouse_state.update(x=x, y=y)
                 time.sleep(0.008)
             p.mouse.move(pt["x"], pt["y"])
-            last = pt
+            _mouse_state.update(x=pt["x"], y=pt["y"])
         time.sleep(0.04)
     finally:
         p.mouse.up()
-    _mouse_state.update({"x": last["x"], "y": last["y"], "known": True})
     return {"ok": True, "points": len(pts)}
 
 
@@ -782,12 +798,9 @@ def cmd_tabs(req):
 
 
 def cmd_close(req):
-    global current_page
-    with state_lock:
-        if current_page is not None and not current_page.is_closed():
-            current_page.close()
-        current_page = None
-    return {"ok": True}
+    if current_page is None or current_page.is_closed():
+        return {"ok": True}
+    return cmd_tab_close({})
 
 
 # ── свободная мышь ──
@@ -941,6 +954,7 @@ def cmd_tab_open(req):
                 pass
             raise
         current_page = pg
+        _mouse_state["known"] = False
     return {"ok": True, "url": pg.url, "title": _page_title(pg)}
 
 
@@ -961,6 +975,8 @@ def cmd_tab_switch(req):
         idx = _tab_index(req.get("index"), len(pages))
         target = pages[idx]
         target.bring_to_front()
+        if target is not current_page:
+            _mouse_state["known"] = False
         current_page = target
     return {"ok": True, "url": target.url, "title": _page_title(target)}
 
@@ -979,14 +995,22 @@ def cmd_tab_close(req):
         if target is None:
             raise ValueError("нет открытых вкладок")
         was_current = current_page is None or target is current_page
+        position = pages.index(target)
         target.close()
         remaining = [pg for pg in context.pages if not pg.is_closed()]
         if was_current:
             # Закрытие фоновой вкладки не должно менять текущую; при закрытии
             # текущей берём соседнюю и реально выводим её вперёд.
-            current_page = remaining[-1] if remaining else None
-            if current_page is not None:
-                current_page.bring_to_front()
+            current_page = None
+            _mouse_state["known"] = False
+            if remaining:
+                neighbour = remaining[min(position, len(remaining) - 1)]
+                try:
+                    neighbour.bring_to_front()
+                except Exception as error:
+                    return {"error": f"Вкладка закрыта, переключиться не удалось: {error}",
+                            "remaining": len(remaining)}
+                current_page = neighbour
     return {"ok": True, "remaining": len(remaining)}
 
 
@@ -1301,16 +1325,20 @@ def save_bookmarks(bookmarks):
     content = "\n".join(lines) + ("\n" if lines else "")
     # атомарно, как остальная память Java: падение посреди записи оставило бы
     # обрезанный файл, и все закладки пропали бы разом
-    tmp = BOOKMARKS_FILE.with_name(BOOKMARKS_FILE.name + ".tmp")
+    target = BOOKMARKS_FILE.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
     try:
-        BOOKMARKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, BOOKMARKS_FILE)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                         prefix=".bookmarks-", delete=False) as handle:
+            tmp = pathlib.Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
     finally:
-        try:
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
 
 
 def cmd_bookmark(req):

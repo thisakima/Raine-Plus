@@ -342,7 +342,16 @@ public final class CamoufoxBridge implements AutoCloseable {
                 // переподключения, и каждая следующая команда падала так же до
                 // перезапуска процесса — браузер оставался мёртвым навсегда.
                 if (line == null) throw new java.net.SocketException("мост закрыл соединение (EOF)");
-                return mapper.readTree(line);
+                JsonNode reply = mapper.readTree(line);
+                // Команду нельзя повторять вслепую. Пустой ответ, ok=false
+                // или подтверждение другой команды не доказывают успех.
+                if (reply == null || !reply.isObject()
+                        || (reply.has("action") && !reply.path("action").equals(request.path("action")))
+                        || (!reply.has("error") && !com.fasterxml.jackson.databind.node.BooleanNode.TRUE.equals(reply.path("ok")))) {
+                    return mapper.createObjectNode().put("error",
+                            "Нет подтверждения действия от браузера. Проверь экран перед повтором.");
+                }
+                return reply;
             }
         } catch (java.net.SocketTimeoutException | java.net.SocketException e) {
             // сокет молчал дольше таймаута или умер. Команду НЕ повторяем:

@@ -11,13 +11,13 @@ public final class ModelText {
      * и будет всплывать вперемешку с воспоминаниями.
      */
     private static final List<String> TOOL_CALL_MARKUP =
-            List.of("DSML", "tool_calls", "<invoke name=", "<function=");
+            List.of("dsml", "tool_calls", "<invoke ", "</invoke>", "<function=", "<tool_call>", "</tool_call>", "<｜");
 
     private ModelText() {}
 
     /** Служебный отказ провайдера не должен стать единственной записью вместо исходной памяти. */
     static boolean invalidMemoryReply(ru.rainedev.raine.llm.ChatResponse response) {
-        if (!response.toolCalls().isEmpty()) return true;
+        if (response.filtered() || !response.toolCalls().isEmpty()) return true;
         String text = response.text().strip().toLowerCase(java.util.Locale.ROOT);
         return text.startsWith("the prompt could not be submitted")
                 || text.startsWith("your prompt could not be submitted")
@@ -27,7 +27,9 @@ public final class ModelText {
     }
 
     public static boolean looksLikeToolCall(String content) {
-        return content != null && TOOL_CALL_MARKUP.stream().anyMatch(content::contains);
+        if (content == null) return false;
+        String lower = content.toLowerCase(java.util.Locale.ROOT);
+        return TOOL_CALL_MARKUP.stream().anyMatch(lower::contains);
     }
 
     /** Снимает обёртки, которые модель дописывает по своей инициативе. */

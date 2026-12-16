@@ -58,4 +58,15 @@ class MemeIndexRecoveryTest {
         assertTrue(Files.notExists(dir.resolve("stray.jpg")), "настоящая сирота убирается");
         assertTrue(library.list().contains("kept.jpg"), library.list());
     }
+
+    @Test
+    void unrelatedFilesAreNotOrphanedMemes() throws Exception {
+        Files.writeString(dir.resolve("index.txt"), "kept.jpg\tописание\n");
+        Files.writeString(dir.resolve("kept.jpg"), "jpeg");
+        Path notes = Files.writeString(dir.resolve("notes.txt"), "заметки");
+        Path backup = Files.writeString(dir.resolve("index.txt.bak"), "резервная копия");
+        new MemeLibrary(dir, null, file -> "");
+        assertTrue(Files.exists(notes));
+        assertTrue(Files.exists(backup));
+    }
 }

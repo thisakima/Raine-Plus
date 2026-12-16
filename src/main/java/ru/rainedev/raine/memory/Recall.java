@@ -193,6 +193,7 @@ public final class Recall {
                 continue;
             }
             DiaryEntry entry = diary.use(match);
+            if (entry == null) continue;
             alreadyGiven.add(entry.id());
             taken++;
             String body = entry.body();

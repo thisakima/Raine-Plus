@@ -459,8 +459,9 @@ public final class ImageGenerator {
     }
 
     private String ask(List<Message> conversation, Look look) {
-        String answer = llm.chat(look.engineer(), conversation, null).text();
-        if (answer == null || answer.isBlank() || isRefusal(answer)) {
+        var response = llm.chat(look.engineer(), conversation, null);
+        String answer = response.text();
+        if (response.truncated() || !response.toolCalls().isEmpty() || answer.isBlank() || isRefusal(answer)) {
             throw new IllegalStateException("The image prompt could not be prepared.");
         }
         return answer;

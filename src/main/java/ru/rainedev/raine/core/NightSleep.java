@@ -72,6 +72,24 @@ public final class NightSleep {
         return Optional.of(Duration.between(now, endsAt));
     }
 
+    /** Одна ночь может начаться как до, так и после полуночи. */
+    public LocalDate plannedFor() {
+        synchronized (planLock) {
+            return plannedFor;
+        }
+    }
+
+    /** Когда показать напоминание, если до этого не случится других событий. */
+    public long millisUntilBedtime(LocalDate remindedFor) {
+        synchronized (planLock) {
+            if (plannedFor == null || plannedFor.equals(remindedFor)) return Long.MAX_VALUE;
+            var now = clock.instant();
+            var zone = clock.getZone();
+            if (!now.isBefore(wakeTime.atZone(zone).toInstant())) return Long.MAX_VALUE;
+            return Math.max(0, Duration.between(now, bedtime.atZone(zone).toInstant()).toMillis());
+        }
+    }
+
     /** Её запланированный отбой; null — плана нет. */
     public LocalDateTime bedtime() {
         synchronized (planLock) {
@@ -154,12 +172,14 @@ public final class NightSleep {
             if (day != null && bed != null && wake != null) {
                 // План прошлой ночи не восстанавливаем: иначе hasPlan() и лог
                 // старта рассказывают о ночи, которая уже закончилась.
-                if (!wake.isAfter(LocalDateTime.now(clock))) {
+                var zone = clock.getZone();
+                var endsAt = wake.atZone(zone).toInstant();
+                if (!endsAt.isAfter(bed.atZone(zone).toInstant()) || !endsAt.isAfter(clock.instant())) {
                     log.info("План прошлой ночи уже истёк (встать должна была в {}) — не восстанавливаю",
                             wake.toLocalTime().withSecond(0));
                     return;
                 }
-                plannedFor = day;
+                plannedFor = nightOf(bed);
                 bedtime = bed;
                 wakeTime = wake;
                 log.info("Ночь помнится с прошлого запуска: ложится {}, встаёт {}",

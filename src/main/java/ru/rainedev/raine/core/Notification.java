@@ -1,6 +1,7 @@
 package ru.rainedev.raine.core;
 
 import java.nio.file.Path;
+import ru.rainedev.raine.memory.ReplyReminder;
 
 /**
  * Событие, требующее внимания: сообщение, напоминание, повод подумать.
@@ -13,8 +14,18 @@ import java.nio.file.Path;
  * @param impulse порыв: она сама решила что-то сделать, а не ей написали.
  *                Пока Telegram недоступен, жить можно только с ними
  * @param pendingFile исходный файл восстановленного уведомления
+ * @param reminder какое ожидание нужно сверить перед показом
  */
-public record Notification(String text, Toolbox tools, boolean ownText, boolean impulse, Path pendingFile) {
+public record Notification(String text, Toolbox tools, boolean ownText, boolean impulse, Path pendingFile,
+                           ReplyReminder reminder) {
+
+    public Notification(String text, Toolbox tools, boolean ownText, boolean impulse, Path pendingFile) {
+        this(text, tools, ownText, impulse, pendingFile, null);
+    }
+
+    public static Notification reminder(String text, ReplyReminder reminder) {
+        return new Notification(text, new Toolbox(), true, false, null, reminder);
+    }
 
     public Notification {
         // уведомление без набора инструментов роняло бы ход на tools().all()
@@ -39,6 +50,6 @@ public record Notification(String text, Toolbox tools, boolean ownText, boolean 
 
     /** Тот же повод, но помеченный как её собственный порыв. */
     public Notification asImpulse() {
-        return new Notification(text, tools, ownText, true, pendingFile);
+        return new Notification(text, tools, ownText, true, pendingFile, reminder);
     }
 }
