@@ -1,0 +1,24 @@
+[Unit]
+Description=Raine — Telegram companion bot
+# Это user-юнит: цели network-online.target в user-менеджере systemd нет,
+# поэтому Wants/After здесь молча игнорируются. Сеть дождётся сам бот
+# (переподключение TDLib), а не порядок запуска.
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Raine
+# JVM закрывает мосты и сохраняет контекст сама. SIGTERM получает сначала
+# она, а systemd принудительно уберёт оставшиеся процессы после таймаута.
+KillMode=mixed
+TimeoutStopSec=8min
+# Открываем файл журнала только после создания каталога. Настройки вывода
+# самой службы применяются также к ExecStartPre.
+ExecStartPre=/usr/bin/mkdir -p %h/Raine/logs
+# Останавливать — сигналом (Ctrl+C или SIGTERM): она сама мягко закроется и
+# сохранит разговор. Restart=no: решать, запускать ли её снова, должен
+# человек, а не systemd (значение never у systemd недопустимо).
+ExecStart=/bin/sh -c 'exec ./build/install/raine/bin/raine >> logs/raine-process.log 2>&1'
+Restart=no
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,323 @@
+package ru.rainedev.raine.phone;
+
+import it.tdlight.jni.TdApi;
+import ru.rainedev.raine.telegram.Polls;
+
+/**
+ * Превращает содержимое сообщения в слова.
+ * <p>
+ * Тип важен сам по себе: «прислал фото» — уже событие, даже без подписи.
+ * Подарок, пропущенный звонок, скриншот переписки — тем более: живой человек
+ * на такое отвечает, а нераспознанное он бы просто не заметил.
+ */
+public final class MessageContent {
+
+    private MessageContent() {}
+
+    public static String describe(TdApi.MessageContent content) {
+        // Escape external values before adding our own structural tags.
+        return switch (content) {
+            // describePlain умеет null: пусть и публичный вход не падает
+            case null -> "";
+            case TdApi.MessageText text -> describeText(text.text)
+                    + (text.linkPreview == null ? "" : "\n" + linkPreview(text.linkPreview));
+            case TdApi.MessageCall call -> call(call);
+            case TdApi.MessagePoll poll -> poll(poll);
+            default -> ControlMarkers.sanitize(describePlain(content));
+        };
+    }
+
+    private static String describePlain(TdApi.MessageContent content) {
+        return switch (content) {
+            // то, из чего состоит обычная переписка
+            case TdApi.MessageText text -> describeText(text.text)
+                    + (text.linkPreview == null ? "" : "\n" + linkPreview(text.linkPreview));
+            case TdApi.MessagePhoto photo -> withCaption("[фото]", photo.caption);
+            case TdApi.MessageVideo video -> withCaption("[видео]", video.caption);
+            case TdApi.MessageAnimation animation ->
+                    animation.animation == null || animation.animation.animation == null
+                            ? "[гифка]"
+                            : "[гифка ref=%d animation_id=%d] %s".formatted(
+                                    ru.rainedev.raine.core.ShortRefs.GIFS.refFor(animation.animation.animation.id),
+                                    animation.animation.animation.id,
+                                    describeText(animation.caption).strip());
+            case TdApi.MessageVoiceNote voice -> withCaption("[голосовое]", voice.caption);
+            case TdApi.MessageVideoNote ignored -> "[кружок]";
+            // id обязателен: без него стикер не забрать себе и не отправить потом,
+            // а взять его больше неоткуда — эмодзи стикер не опознаёт
+            case TdApi.MessageSticker sticker -> sticker.sticker == null
+                    ? "[стикер]"
+                    : "[стикер ref=%d sticker_id=%d] %s".formatted(
+                            ru.rainedev.raine.core.ShortRefs.STICKERS.refFor(sticker.sticker.id),
+                            sticker.sticker.id,
+                            sticker.sticker.emoji == null ? "" : sticker.sticker.emoji);
+            case TdApi.MessageAudio audio -> withCaption(
+                    "[аудио] " + (audio.audio == null || audio.audio.title == null ? "" : audio.audio.title),
+                    audio.caption);
+            case TdApi.MessageDocument document -> withCaption(
+                    "[файл] " + (document.document == null || document.document.fileName == null
+                            || document.document.fileName.isEmpty() ? "без имени" : document.document.fileName),
+                    document.caption);
+            case TdApi.MessageAnimatedEmoji emoji -> "[анимированное эмодзи] " + orEmpty(emoji.emoji);
+
+            // «я тут», «давай встретимся здесь»
+            case TdApi.MessageLocation location -> location.location == null ? "[геопозиция]"
+                    // Locale.ROOT: иначе русская локаль печатает «55,7551, 37,6171» —
+                    // запятая и как разделитель координат, и как десятичная
+                    : String.format(java.util.Locale.ROOT, "[геопозиция] %.4f, %.4f",
+                            location.location.latitude, location.location.longitude);
+            case TdApi.MessageLiveLocation live -> "[геопозиция в реальном времени]";
+            case TdApi.MessageVenue venue -> venue.venue == null ? "[место]"
+                    : "[место] " + orEmpty(venue.venue.title) + " — " + orEmpty(venue.venue.address);
+            case TdApi.MessageProximityAlertTriggered ignored -> "[оказались рядом]";
+
+            // номер телефона — это половина смысла присланного контакта:
+            // без него непонятно, чем этим контактом вообще пользоваться
+            case TdApi.MessageContact contact -> contact.contact == null ? "[контакт]"
+                    : contactText(contact.contact);
+            case TdApi.MessageContactRegistered ignored -> "[этот человек только что появился в Telegram]";
+            case TdApi.MessageUsersShared ignored -> "[поделились контактами]";
+            case TdApi.MessageChatShared ignored -> "[поделились чатом]";
+
+            // забавы
+            case TdApi.MessageDice dice -> "[" + orEmpty(dice.emoji) + " выпало " + dice.value + "]";
+            case TdApi.MessageStakeDice ignored -> "[кубик на ставку]";
+            case TdApi.MessagePoll poll -> poll(poll);
+            case TdApi.MessagePollOptionAdded added ->
+                    "[в опрос добавили вариант] " + describeText(added.text);
+            case TdApi.MessagePollOptionDeleted ignored -> "[из опроса убрали вариант]";
+            case TdApi.MessageGame game -> "[игра] " + (game.game == null ? ""
+                    : orEmpty(game.game.title) + " — " + orEmpty(game.game.description));
+            case TdApi.MessageGameScore score -> "[результат в игре] " + score.score;
+            case TdApi.MessageStory ignored -> "[история]";
+            case TdApi.MessageChecklist ignored -> "[список дел]";
+            case TdApi.MessageChecklistTasksDone ignored -> "[отметили дела в списке]";
+            case TdApi.MessageChecklistTasksAdded ignored -> "[в список добавили дела]";
+
+            // звонки: пропущенный — отдельное событие
+            case TdApi.MessageCall call -> call(call);
+            case TdApi.MessageGroupCall ignored -> "[групповой звонок]";
+            case TdApi.MessageVideoChatScheduled ignored -> "[видеовстреча назначена]";
+            case TdApi.MessageVideoChatStarted ignored -> "[видеовстреча началась]";
+            case TdApi.MessageVideoChatEnded ignored -> "[видеовстреча закончилась]";
+            case TdApi.MessageInviteVideoChatParticipants ignored -> "[позвали на видеовстречу]";
+
+            // подарки — повод для чувств, а не служебная запись
+            case TdApi.MessageGift gift -> {
+                // Цена и подпись важны и тогда, когда картинку подарка модель
+                // видит нативно и текстовое описание подавлено.
+                String cost = gift.gift == null ? "" : " за " + gift.gift.starCount + " звёзд";
+                String note = gift.text == null || gift.text.text == null || gift.text.text.isBlank()
+                        ? "" : ": " + ControlMarkers.sanitize(gift.text.text);
+                yield "[подарок" + cost + note + "]";
+            }
+            case TdApi.MessageUpgradedGift ignored -> "[улучшенный подарок]";
+            case TdApi.MessageRefundedUpgradedGift ignored -> "[подарок вернули]";
+            case TdApi.MessageUpgradedGiftPurchaseOffer ignored -> "[предложение купить подарок]";
+            case TdApi.MessageUpgradedGiftPurchaseOfferRejected ignored -> "[предложение о подарке отклонено]";
+            case TdApi.MessageGiftedPremium premium -> "[подарил премиум на " + premium.monthCount + " мес]";
+            case TdApi.MessagePremiumGiftCode ignored -> "[код на премиум в подарок]";
+            case TdApi.MessageGiftedStars stars -> "[подарил " + stars.starCount + " звёзд]";
+            // case TdApi.MessageGiftedTon ton -> "[подарил TON]"; // removed in newer TDLib
+            // case TdApi.MessageGiftedTon ignored -> "[подарил TON]"; // class doesn't exist in this TDLib version
+
+            // розыгрыши в каналах
+            case TdApi.MessageGiveaway ignored -> "[розыгрыш]";
+            case TdApi.MessageGiveawayCreated ignored -> "[объявлен розыгрыш]";
+            case TdApi.MessageGiveawayCompleted completed ->
+                    "[розыгрыш завершён] победителей: " + completed.winnerCount;
+            case TdApi.MessageGiveawayWinners winners ->
+                    "[победители розыгрыша] " + winners.winnerCount;
+            case TdApi.MessageGiveawayPrizeStars prize -> "[приз розыгрыша] " + prize.starCount + " звёзд";
+
+            // деньги
+            case TdApi.MessageInvoice ignored -> "[счёт на оплату]";
+            case TdApi.MessagePaymentSuccessful payment ->
+                    "[оплачено] " + money(payment.totalAmount, payment.currency);
+            case TdApi.MessagePaymentSuccessfulBot payment ->
+                    "[оплачено] " + money(payment.totalAmount, payment.currency);
+            case TdApi.MessagePaymentRefunded ignored -> "[оплату вернули]";
+            case TdApi.MessagePaidMedia paid ->
+                    withCaption("[платное вложение] " + paid.starCount + " звёзд", paid.caption);
+            case TdApi.MessagePaidMessagesRefunded refunded ->
+                    "[вернули оплату за сообщения] " + refunded.messageCount;
+            case TdApi.MessagePaidMessagePriceChanged ignored -> "[изменилась цена сообщений]";
+            case TdApi.MessageDirectMessagePriceChanged ignored -> "[изменилась цена личных сообщений]";
+
+            // исчезающее: посмотреть уже нельзя, но знать, что было, важно
+            case TdApi.MessageExpiredPhoto ignored -> "[исчезнувшее фото]";
+            case TdApi.MessageExpiredVideo ignored -> "[исчезнувшее видео]";
+            case TdApi.MessageExpiredVideoNote ignored -> "[исчезнувший кружок]";
+            case TdApi.MessageExpiredVoiceNote ignored -> "[исчезнувшее голосовое]";
+            case TdApi.MessageScreenshotTaken ignored -> "[сделали скриншот переписки]";
+
+            // что происходит вокруг в группах и каналах
+            case TdApi.MessagePinMessage pinned ->
+                    "[закрепили сообщение] message_id=" + pinned.messageId;
+            case TdApi.MessageChatAddMembers add ->
+                    "[в чат добавили участников] " + (add.memberUserIds == null ? 0 : add.memberUserIds.length);
+            case TdApi.MessageChatJoinByLink ignored -> "[присоединился по ссылке]";
+            case TdApi.MessageChatJoinByRequest ignored -> "[приняли заявку в чат]";
+            case TdApi.MessageChatDeleteMember left -> "[участник вышел] user_id=" + left.userId;
+            // названия приходят строкой, которая бывает null: конкатенация
+            // дала бы ей «[чат переименован] null» как настоящее имя
+            case TdApi.MessageChatChangeTitle title -> "[чат переименован] " + orEmpty(title.title);
+            case TdApi.MessageChatChangePhoto ignored -> "[сменили фото чата]";
+            case TdApi.MessageChatDeletePhoto ignored -> "[убрали фото чата]";
+            case TdApi.MessageBasicGroupChatCreate created -> "[создана группа] " + orEmpty(created.title);
+            case TdApi.MessageSupergroupChatCreate created -> "[создана супергруппа] " + orEmpty(created.title);
+            case TdApi.MessageChatUpgradeTo ignored -> "[группа стала супергруппой]";
+            case TdApi.MessageChatUpgradeFrom ignored -> "[выросла из обычной группы]";
+            case TdApi.MessageChatOwnerLeft ignored -> "[владелец покинул чат]";
+            case TdApi.MessageChatOwnerChanged ignored -> "[у чата сменился владелец]";
+            case TdApi.MessageChatSetTheme ignored -> "[сменили оформление чата]";
+            case TdApi.MessageChatSetBackground ignored -> "[сменили фон чата]";
+            case TdApi.MessageChatSetMessageAutoDeleteTime ignored -> "[задали срок жизни сообщений]";
+            case TdApi.MessageChatHasProtectedContentToggled ignored -> "[переключили защиту содержимого]";
+            case TdApi.MessageChatHasProtectedContentDisableRequested ignored ->
+                    "[запросили снятие защиты содержимого]";
+            case TdApi.MessageChatBoost ignored -> "[чат поддержали бустом]";
+
+            case TdApi.MessageForumTopicCreated ignored -> "[создана тема]";
+            case TdApi.MessageForumTopicEdited ignored -> "[тему изменили]";
+            case TdApi.MessageForumTopicIsClosedToggled ignored -> "[тему закрыли или открыли]";
+            case TdApi.MessageForumTopicIsHiddenToggled ignored -> "[тему скрыли или показали]";
+
+            // предложенные посты в каналах
+            case TdApi.MessageSuggestedPostApproved ignored -> "[предложенный пост одобрен]";
+            case TdApi.MessageSuggestedPostDeclined ignored -> "[предложенный пост отклонён]";
+            case TdApi.MessageSuggestedPostApprovalFailed ignored -> "[пост не удалось одобрить]";
+            case TdApi.MessageSuggestedPostPaid ignored -> "[за пост заплатили]";
+            case TdApi.MessageSuggestedPostRefunded ignored -> "[оплату за пост вернули]";
+
+            case TdApi.MessageSuggestProfilePhoto ignored -> "[предложили фото профиля]";
+            case TdApi.MessageSuggestBirthdate ignored -> "[предложили указать день рождения]";
+            case TdApi.MessageBotWriteAccessAllowed ignored -> "[разрешили боту писать]";
+            case TdApi.MessageManagedBotCreated ignored -> "[создан управляемый бот]";
+            case TdApi.MessageWebAppDataSent ignored -> "[отправлены данные приложения]";
+            case TdApi.MessageWebAppDataReceived ignored -> "[получены данные приложения]";
+            case TdApi.MessagePassportDataSent ignored -> "[отправлены документы]";
+            case TdApi.MessagePassportDataReceived ignored -> "[получены документы]";
+            case TdApi.MessageCustomServiceAction action -> "[служебное] " + orEmpty(action.text);
+
+            case TdApi.MessageUnsupported ignored -> "[сообщение, которое здесь не показать]";
+            case null -> "";
+            // на случай, если в Telegram появится что-то новое: лучше странная
+            // пометка, чем молчание о том, что сообщение вообще было
+            default -> "[" + content.getClass().getSimpleName().replace("Message", "") + "]";
+        };
+    }
+
+    /** Строковое поле TDLib бывает null: литерал «null» в контексте — ложный факт. */
+    private static String orEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    /** Контакт без висячей запятой, если имени нет вовсе. */
+    private static String contactText(TdApi.Contact contact) {
+        String name = (orEmpty(contact.firstName) + " " + orEmpty(contact.lastName)).strip();
+        String phone = orEmpty(contact.phoneNumber).strip();
+        if (name.isEmpty()) {
+            return "[контакт]" + (phone.isEmpty() ? "" : " " + phone);
+        }
+        return "[контакт] " + name + (phone.isEmpty() ? "" : ", " + phone);
+    }
+
+    private static String poll(TdApi.MessagePoll message) {
+        TdApi.Poll poll = message.poll;
+        if (poll == null) return "[опрос: данные недоступны]";
+        StringBuilder out = new StringBuilder(poll.type instanceof TdApi.PollTypeQuiz ? "[викторина] " : "[опрос] ")
+                .append(describeText(poll.question));
+        if (message.description != null && message.description.text != null
+                && !message.description.text.isBlank()) {
+            out.append(" — ").append(ControlMarkers.sanitize(message.description.text.strip()));
+        }
+        out.append(poll.isAnonymous ? "\n  анонимный" : "\n  голоса открыты")
+                .append(poll.allowsMultipleAnswers ? "; несколько ответов" : "; один ответ")
+                .append(poll.allowsRevoting ? "; голос можно изменить" : "; голос нельзя изменить");
+        if (poll.canSeeResults) out.append("; проголосовало: ").append(poll.totalVoterCount);
+        for (int i : Polls.displayOrder(poll)) {
+            TdApi.PollOption option = poll.options[i];
+            if (option == null) continue;
+            out.append("\n  option_id=").append(i).append(": ").append(describeText(option.text));
+            if (poll.canSeeResults) out.append(" — ").append(option.voterCount)
+                    .append(" (").append(option.votePercentage).append("%)");
+            if (option.isChosen) out.append(" [ТВОЙ ГОЛОС]");
+            if (option.isBeingChosen) out.append(" [ГОЛОС В ОБРАБОТКЕ]");
+        }
+        if (poll.isClosed) out.append("\n  опрос закрыт");
+        else if (poll.voteRestrictionReason != null) out.append("\n  голосование недоступно для этого аккаунта");
+        else out.append("\n  опрос открыт; #vote_poll принимает точные option_ids");
+        return out.toString();
+    }
+
+    /** Звонок размечен тегом: на него потом можно сослаться так же, как на вложение. */
+    private static String call(TdApi.MessageCall call) {
+        String outcome = call.discardReason instanceof TdApi.CallDiscardReasonMissed ? " missed"
+                : call.discardReason instanceof TdApi.CallDiscardReasonDeclined ? " declined" : "";
+        return "<call is_video=\"%s\" duration=\"%d\"%s />".formatted(call.isVideo, call.duration, outcome);
+    }
+
+    /**
+     * Суммы в TDLib приходят в минорных единицах конкретной валюты: без деления
+     * счёт на 10 долларов читался бы как «1000 USD». Но делитель у каждой валюты
+     * свой — у иен и вон минорных единиц нет, у динаров три знака.
+     */
+    private static String money(long minorUnits, String currency) {
+        // неизвестная валюта (XTR — Telegram Stars, BTC и прочие вне ISO 4217)
+        // приходит целыми единицами, а не минорными: делить на 100 значило
+        // показать подарок в 100 звёзд как 1 звезду
+        int digits = 0;
+        if (currency != null) {
+            try {
+                digits = java.util.Currency.getInstance(currency).getDefaultFractionDigits();
+            } catch (IllegalArgumentException unknown) {
+                // XTR, BTC: считаем целыми
+            }
+        }
+        if (digits < 0) digits = 0;
+        String value = java.math.BigDecimal.valueOf(minorUnits, digits).stripTrailingZeros().toPlainString();
+        return value + " " + (currency == null ? "" : currency);
+    }
+
+    private static String linkPreview(TdApi.LinkPreview preview) {
+        StringBuilder out = new StringBuilder("<link_preview");
+        attribute(out, "url", preview.url);
+        attribute(out, "site", preview.siteName);
+        attribute(out, "title", preview.title);
+        attribute(out, "author", preview.author);
+        String description = ControlMarkers.sanitize(preview.description == null ? "" : preview.description.text);
+        return description.isEmpty()
+                ? out.append(" />").toString()
+                : out.append(">\n").append(description).append("\n</link_preview>").toString();
+    }
+
+    private static void attribute(StringBuilder out, String name, String value) {
+        if (value != null && !value.isEmpty()) {
+            // значения приходят с чужих сайтов: кавычка не должна вырваться
+            // из атрибута и подделать остальную разметку
+            out.append(' ').append(name).append("=\"").append(ControlMarkers.attr(value)).append('"');
+        }
+    }
+
+    private static String withCaption(String prefix, TdApi.FormattedText caption) {
+        String text = describeText(caption);
+        return text.isEmpty() ? prefix : prefix + "\n" + text;
+    }
+
+    private static String describeText(TdApi.FormattedText formatted) {
+        if (formatted == null || formatted.text == null) return "";
+        if (formatted.entities == null) return ControlMarkers.sanitize(formatted.text);
+        var seen = new java.util.LinkedHashSet<String>();
+        for (var entity : formatted.entities) {
+            if (entity != null && entity.type instanceof TdApi.TextEntityTypeCustomEmoji emoji
+                    && emoji.customEmojiId > 0 && entity.offset >= 0 && entity.length > 0
+                    && (long) entity.offset + entity.length <= formatted.text.length()) {
+                seen.add(formatted.text.substring(entity.offset, entity.offset + entity.length)
+                        + " :custom:" + emoji.customEmojiId + ":");
+            }
+        }
+        return ControlMarkers.sanitize(seen.isEmpty() ? formatted.text
+                : formatted.text + "\n[custom emoji: " + String.join(", ", seen) + "]");
+    }
+}

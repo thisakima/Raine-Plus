@@ -1,0 +1,13 @@
+# Зависимости голосового (call_bridge.py) и браузерного (firefox_bridge.py,
+# camoufox-login.py) мостов. Версии зафиксированы под проверенное окружение:
+# ntgcalls 3.x имеет жёсткие требования к API (create_p2p_call, StreamMode),
+# незакреплённая установка молча подхватила бы мажорное обновление.
+ntgcalls==3.0.7
+numpy==2.5.5
+soundfile==0.14.0
+requests==2.34.2
+camoufox==0.5.9
+playwright==1.62.0
+# firefox_bridge чистит заглушку поиска в профиле через lz4.block;
+# camoufox его не приносит, а без пакета чистка молча пропускается
+lz4==4.4.5
