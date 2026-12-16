@@ -1329,7 +1329,7 @@ public final class TelegramTools {
     }
 
     static List<String> mediaNames(java.nio.file.Path directory, int limit) throws java.io.IOException {
-        if (!java.nio.file.Files.isDirectory(directory)) return List.of();
+        if (directory == null || limit <= 0 || !java.nio.file.Files.isDirectory(directory)) return List.of();
         record FileEntry(String name, java.nio.file.attribute.FileTime modified) {}
         try (var files = java.nio.file.Files.list(directory)) {
             var entries = new java.util.ArrayList<FileEntry>();
@@ -1378,23 +1378,17 @@ public final class TelegramTools {
      * она называет только имя, а где он лежит — забота кода.
      */
     private java.nio.file.Path resolveMedia(String filename) {
-        java.nio.file.Path file = gallery.resolve(filename);
-        if (java.nio.file.Files.exists(file)) {
-            return file;
-        }
-        if (videoDir != null) {
-            java.nio.file.Path video = videoDir.resolve(filename);
-            if (java.nio.file.Files.exists(video)) {
-                return video;
-            }
-        }
-        if (memeBox != null) {
-            java.nio.file.Path meme = memeBox.resolve(filename);
-            if (meme != null && java.nio.file.Files.exists(meme)) {
-                return meme;
-            }
-        }
-        return null;
+        var file = mediaFile(gallery, filename);
+        if (file == null) file = mediaFile(videoDir, filename);
+        if (file == null && memeBox != null) file = memeBox.resolve(filename);
+        return file;
+    }
+
+    /** Те же правила, что при перечислении: только обычный файл в самой папке. */
+    static java.nio.file.Path mediaFile(java.nio.file.Path directory, String filename) {
+        if (directory == null || !isPlainFilename(filename)) return null;
+        var file = directory.resolve(filename);
+        return java.nio.file.Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? file : null;
     }
 
     /**
@@ -2013,15 +2007,15 @@ public final class TelegramTools {
                         if (!isPlainFilename(photoName)) {
                             return "Filename must be a plain name, without slashes or dots leading elsewhere.";
                         }
-                        java.nio.file.Path photo = gallery.resolve(photoName);
-                        if (!java.nio.file.Files.exists(photo) && memeBox != null) {
+                        java.nio.file.Path photo = mediaFile(gallery, photoName);
+                        if (photo == null && memeBox != null) {
                             // не снимок из галереи — может, мем из коробки
                             java.nio.file.Path meme = memeBox.resolve(photoName);
                             if (meme != null) {
                                 photo = meme;
                             }
                         }
-                        if (!java.nio.file.Files.exists(photo)) {
+                        if (photo == null) {
                             return "There is no such photo. Take one with take_photo first, "
                                     + "or check your meme box with #meme_list.";
                         }
@@ -2065,8 +2059,8 @@ public final class TelegramTools {
                         if (!isPlainFilename(audioName)) {
                             return "Filename must be a plain name, without slashes or dots leading elsewhere.";
                         }
-                        java.nio.file.Path recorded = voiceDir.resolve(audioName);
-                        if (!java.nio.file.Files.exists(recorded)) {
+                        java.nio.file.Path recorded = mediaFile(voiceDir, audioName);
+                        if (recorded == null) {
                             return "There is no such voice message. Record one with record_audio first.";
                         }
                         long voiceId;
@@ -3032,7 +3026,7 @@ public final class TelegramTools {
         // «..» ловит выход наружу, «/» и «\\» — путь вместо имени. Пустое имя,
         // «.» и скрытые файлы тоже не выбор из галереи: они либо сам каталог,
         // либо служебные (index.txt, .raine-*.tmp) — отдавать их нельзя
-        return !name.isEmpty() && !name.startsWith(".") && !name.contains("/") && !name.contains("\\")
+        return name != null && !name.isBlank() && !name.startsWith(".") && !name.contains("/") && !name.contains("\\")
                 && !name.contains("..") && !name.contains("\0") && !name.equals("index.txt");
     }
 
@@ -5607,7 +5601,7 @@ public final class TelegramTools {
                         // санитизируем один раз до обеих веток: имя приходит от
                         // Telegram, и «../x» в ветке коллизий уезжало бы как есть
                         String base = downloaded.get().getFileName().toString()
-                                .replaceAll("[^A-Za-z0-9._-]", "_");
+                                .replaceAll("[^A-Za-z0-9._-]", "_").replaceAll("[.]{2,}", "_");
                         java.nio.file.Path target = gallery.resolve("saved_" + messageId + "_" + base);
                         int counter = 1;
                         while (java.nio.file.Files.exists(target)) {

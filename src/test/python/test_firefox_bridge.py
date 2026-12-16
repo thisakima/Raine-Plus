@@ -195,6 +195,37 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(ConnectionError):
                 self.bridge.send_json(sock, {})
 
+    def test_fractional_or_boolean_tab_index_is_not_a_valid_selection(self):
+        page = Mock()
+        page.is_closed.return_value = False
+        with patch.object(self.bridge, "context", Mock(pages=[page, page])), \
+                patch.object(self.bridge, "current_page", page):
+            for fn in (self.bridge.cmd_tab_close, self.bridge.cmd_tab_switch):
+                for invalid in (0.5, True, False, None):
+                    with self.assertRaises(ValueError):
+                        fn({"index": invalid})
+        page.close.assert_not_called()
+        page.bring_to_front.assert_not_called()
+
+    def test_incomplete_download_does_not_leave_a_file_or_occupy_the_name(self):
+        page = MagicMock()
+        download = page.context.expect_event.return_value.__enter__.return_value.value
+        download.suggested_filename = "recording.ogg"
+        def fail(target):
+            pathlib.Path(target).write_bytes(b"partial")
+            raise OSError("interrupted")
+        download.save_as.side_effect = fail
+        with tempfile.TemporaryDirectory() as dest, patch.object(self.bridge, "page", return_value=page):
+            with self.assertRaises(OSError):
+                self.bridge.cmd_download({"selector": "#save", "dir": dest})
+            self.assertEqual([], list(pathlib.Path(dest).iterdir()))
+            download.delete.assert_called_once()
+
+    def test_disconnected_client_gets_no_second_json_reply(self):
+        with patch.object(self.bridge, "send_json", side_effect=OSError("closed")) as send:
+            self.assertFalse(self.bridge.process_line(None, '{}'))
+            send.assert_called_once()
+
     def test_failed_switch_does_not_redirect_subsequent_actions(self):
         old, target = Mock(), Mock()
         old.is_closed.return_value = False

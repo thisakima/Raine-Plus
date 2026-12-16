@@ -15,6 +15,17 @@ public final class ModelText {
 
     private ModelText() {}
 
+    /** Служебный отказ провайдера не должен стать единственной записью вместо исходной памяти. */
+    static boolean invalidMemoryReply(ru.rainedev.raine.llm.ChatResponse response) {
+        if (!response.toolCalls().isEmpty()) return true;
+        String text = response.text().strip().toLowerCase(java.util.Locale.ROOT);
+        return text.startsWith("the prompt could not be submitted")
+                || text.startsWith("your prompt could not be submitted")
+                || text.startsWith("the prompt contains sensitive words")
+                || text.startsWith("content policy violation")
+                || text.matches("(?s)^(?:(?:i['’]m )?sorry[,!. ]+)?i (?:can['’]t|cannot) assist with that\\b.*");
+    }
+
     public static boolean looksLikeToolCall(String content) {
         return content != null && TOOL_CALL_MARKUP.stream().anyMatch(content::contains);
     }

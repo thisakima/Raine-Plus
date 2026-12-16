@@ -44,7 +44,10 @@ public final class OpenAiCompatibleClient implements LlmClient {
      */
     private final String sessionId = java.util.UUID.randomUUID().toString();
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper()
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(com.fasterxml.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION.mappedFeature())
+            .enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     @FunctionalInterface
     interface Sender {
         HttpResponse<String> send(HttpRequest request) throws IOException, InterruptedException;
@@ -60,7 +63,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
      * ключу, а не к модели, и такой ключ просто выбывает из перебора.
      */
     private final List<String> keys;
-    /** Последний сработавший ключ: с него начинаем, чтобы не тревожить мёртвый. */
+    /** Последний сработавший ключ для журнала переключений. */
     private volatile int activeKey;
     /** Ключи эмбеддингов: пустой ключ — «без авторизации» (локальный сервер). */
     private final List<String> embeddingKeys;
@@ -181,7 +184,9 @@ public final class OpenAiCompatibleClient implements LlmClient {
         String response = withKeys(config.baseUrl(), keys, true, "chat/completions", body, timeout, attempts);
         Transcript.save(withoutImageData(body), response);
         try {
-            ChatResponse parsed = mapper.readValue(response, ChatResponse.class);
+            JsonNode root = mapper.readTree(response);
+            validateToolBatch(root);
+            ChatResponse parsed = mapper.treeToValue(root, ChatResponse.class);
             // literal null в теле (Jackson возвращает null) — тоже не ответ
             if (parsed == null) {
                 throw new LlmFailure(502, "Шлюз вернул null вместо chat completion");
@@ -208,6 +213,32 @@ public final class OpenAiCompatibleClient implements LlmClient {
             return parsed;
         } catch (IOException e) {
             throw new UncheckedIOException("Не удалось разобрать ответ модели", e);
+        }
+    }
+
+    // Проверяем до преобразования в Message: там null-элементы отбрасываются.
+    // Частичный пакет и одинаковые id нельзя ни выполнить, ни связать с результатами.
+    private static void validateToolBatch(JsonNode root) {
+        if (root == null) return;
+        JsonNode choice = root.path("choices").path(0);
+        JsonNode message = choice.path("message");
+        // При обрыве даже имя последнего инструмента может отсутствовать.
+        // Сохраняем finish_reason и usage для следующего шага, команды отбрасываем целиком.
+        if (ChatResponse.incompleteReason(choice.path("finish_reason").textValue())) {
+            if (message instanceof ObjectNode object) object.remove("tool_calls");
+            return;
+        }
+        JsonNode calls = message.path("tool_calls");
+        if (calls.isMissingNode() || calls.isNull()) return;
+        if (!calls.isArray()) throw new LlmFailure(502, "Шлюз вернул некорректный список инструментов");
+        var ids = new java.util.HashSet<String>();
+        for (JsonNode call : calls) {
+            String id = call.path("id").textValue();
+            String name = call.path("function").path("name").textValue();
+            if (id == null || id.isBlank() || !ids.add(id) || name == null || name.isBlank()
+                    || (call.has("type") && !"function".equals(call.path("type").textValue()))) {
+                throw new LlmFailure(502, "Шлюз вернул неполные или неоднозначные вызовы инструментов");
+            }
         }
     }
 
@@ -501,7 +532,10 @@ public final class OpenAiCompatibleClient implements LlmClient {
                 }
                 result[i] = value.doubleValue();
             }
-            if (embeddingCache.size() > MAX_EMBEDDING_CACHE) embeddingCache.clear();
+            if (java.util.Arrays.stream(result).allMatch(value -> value == 0)) {
+                throw new IllegalStateException("Эндпоинт вернул нулевой вектор эмбеддинга");
+            }
+            if (embeddingCache.size() >= MAX_EMBEDDING_CACHE) embeddingCache.clear();
             embeddingCache.put(key, result.clone());
             return result;
         } catch (IOException e) {
@@ -543,20 +577,18 @@ public final class OpenAiCompatibleClient implements LlmClient {
      * Запрос с перебором ключей. Отказ по балансу или доступу (401/402,
      * биллинговый 403) относится к ключу, а не к модели: ключ остывает в
      * {@code blocked} на {@link #BLOCKED_TTL}, и тот же запрос уходит
-     * следующим. Начинаем с последнего сработавшего — иначе после каждого
-     * отказа уходил бы лишний запрос мёртвым ключом.
+     * следующим. Обходим в порядке конфига, чтобы после истечения блокировки
+     * основной ключ снова пробовался первым.
      * <p>
      * Остывшие ключи в запросе не участвуют вовсе: когда мертвы все, ошибка
      * возвращается сразу — без сети и без строки в журнале на каждый вызов.
      */
     private String withKeys(String baseUrl, List<String> keys, boolean rememberActive,
                             String path, ObjectNode body, Duration timeout, int attempts) {
-        int start = rememberActive ? Math.floorMod(activeKey, keys.size()) : 0;
         RuntimeException last = null;
-        for (int shift = 0; shift < keys.size(); shift++) {
-            int index = (start + shift) % keys.size();
+        for (int index = 0; index < keys.size(); index++) {
             String key = keys.get(index);
-            Block cooling = blocked.get(baseUrl + "|" + (key == null ? "" : key));
+            Block cooling = blocked.get(withSlash(baseUrl) + "|" + (key == null ? "" : key));
             if (cooling != null && System.currentTimeMillis() < cooling.until()) {
                 last = cooling.failure();
                 continue;
@@ -587,7 +619,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
                         int maxAttempts) {
         // блокировка по аккаунту: адрес + ключ. Разные провайдеры (зрение,
         // эмбеддинги) не глушат друг друга, а один шлюз — глушится целиком
-        String blockKey = baseUrl + "|" + (apiKey == null ? "" : apiKey);
+        String blockKey = withSlash(baseUrl) + "|" + (apiKey == null ? "" : apiKey);
         Block blockedNow = blocked.get(blockKey);
         if (blockedNow != null) {
             if (System.currentTimeMillis() < blockedNow.until()) throw blockedNow.failure();
@@ -706,8 +738,13 @@ public final class OpenAiCompatibleClient implements LlmClient {
             }
             int status = error.path("status").asInt(0);
             if (status < 400 || status > 599) {
-                String code = error.path("code").asText("");
-                if (code.contains("insufficient_quota")) {
+                String code = error.path("code").asText("").toLowerCase(java.util.Locale.ROOT);
+                int numericCode = error.path("code").asInt(0);
+                if (numericCode >= 400 && numericCode <= 599) {
+                    status = numericCode;
+                } else if (code.equals("invalid_api_key")) {
+                    status = 401;
+                } else if (code.contains("insufficient_quota")) {
                     status = 402;
                 } else if (code.contains("rate") || code.contains("overloaded")) {
                     status = 429;

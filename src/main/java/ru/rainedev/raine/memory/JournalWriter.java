@@ -109,6 +109,7 @@ public final class JournalWriter {
         String text = "";
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             ChatResponse response = llm.chat(systemPrompt, conversation, null);
+            if (ModelText.invalidMemoryReply(response)) return false;
             if (response.truncated()) {
                 // Обрезанная страница — половина мысли; не сохраняем её как день.
                 log.warn("Страница дневника обрезана по длине, попытка {}", attempt);

@@ -79,6 +79,7 @@ public final class DreamJournal {
             if (interrupted.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 return false;
             }
+            if (ModelText.invalidMemoryReply(response)) return false;
             if (response.truncated()) {
                 // Обрезанный сон — обрывок без конца; лучше не приснился.
                 log.debug("Сон обрезан по длине — не записываю");

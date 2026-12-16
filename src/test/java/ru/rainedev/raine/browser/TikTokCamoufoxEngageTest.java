@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import ru.rainedev.raine.config.Config;
 import ru.rainedev.raine.core.Toolbox;
 import ru.rainedev.raine.llm.Message;
@@ -15,6 +16,7 @@ import ru.rainedev.raine.vision.Vision;
 
 /** Живой сценарий: профиль → закреплённое видео → лайк → комментарий (через Camoufox). */
 @Tag("integration")
+@EnabledIfEnvironmentVariable(named = "RAINE_TEST_PUBLIC_POST", matches = "true")
 @Timeout(value = 25, unit = TimeUnit.MINUTES)
 class TikTokCamoufoxEngageTest {
     @Test

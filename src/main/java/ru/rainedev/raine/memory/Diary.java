@@ -51,7 +51,7 @@ public final class Diary {
         double[] embed(String text);
     }
 
-    private Embedder embedder;
+    private volatile Embedder embedder;
 
     public Diary(Path dir) {
         this.dir = dir;
@@ -260,12 +260,13 @@ public final class Diary {
      * Поэтому вектор досчитывается при первой встрече и сохраняется.
      */
     private DiaryEntry withEmbedding(DiaryEntry entry, int expectedLength) {
-        if (entry.embedding().length == expectedLength || embedder == null || entry.body().isBlank()) {
+        Embedder currentEmbedder = embedder;
+        if (entry.embedding().length == expectedLength || currentEmbedder == null || entry.body().isBlank()) {
             return entry;
         }
         try {
             // табуляции ломали разбор ответа эндпоинта
-            double[] embedding = embedder.embed(entry.body().replace("\t", "  "));
+            double[] embedding = currentEmbedder.embed(entry.body().replace("\t", "  "));
             if (embedding.length == 0 || !Similarity.finite(embedding)) {
                 // невалидный вектор навсегда выкинул бы запись из выдачи
                 log.debug("Эндпоинт вернул пустой или нечисловой вектор для {}", entry.id());
@@ -412,7 +413,8 @@ public final class Diary {
             throw new IllegalArgumentException("Запись с нечисловой уверенностью не сохраняется");
         }
         long id = Instant.now().getEpochSecond();
-        while (Files.exists(dir.resolve(id + ".md"))) {
+        while (entries.containsKey(Long.toString(id)) || taken.containsKey(Long.toString(id))
+                || Files.exists(dir.resolve(id + ".md"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             id++;
         }
         DiaryEntry entry = new DiaryEntry(String.valueOf(id), body.strip(), embedding,
@@ -430,7 +432,9 @@ public final class Diary {
         meta.put("usageCount", entry.metadata().usageCount());
         ArrayNode vector = meta.putArray("embedding");
         for (double value : entry.embedding()) {
-            vector.add(Math.round(value * 1_000_000d) / 1_000_000d);
+            // Округление до шести знаков превращало малые векторы в нулевые,
+            // а большие компоненты насыщались до Long.MAX_VALUE.
+            vector.add(value);
         }
         try {
             Files.createDirectories(dir);

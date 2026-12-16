@@ -91,6 +91,10 @@ public final class Recall {
         boolean searched = false;
         for (int step = 0; step < MAX_STEPS; step++) {
             ChatResponse response = llm.chat(SEARCHER_PROMPT, session, tools.asJson());
+            if (response.truncated()) {
+                session.add(Message.user("The reply was incomplete. Use a shorter query or answer."));
+                continue;
+            }
             List<ToolCall> calls = response.toolCalls();
             // модель бывает отвечает без текста и без вызовов: пустое
             // assistant-сообщение шлюз потом отвергает (нет ни content, ни

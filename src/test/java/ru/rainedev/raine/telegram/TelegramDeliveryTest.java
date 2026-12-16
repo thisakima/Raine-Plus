@@ -448,4 +448,41 @@ class TelegramDeliveryTest {
             }
         }
     }
+
+    @Test void reconciliationDoesNotHoldTheJournalLockDuringStoryLookup() {
+        var tracker = tracker(null);
+        var story = new TdApi.Story();
+        story.posterChatId = 22;
+        story.id = 2_000_000_001;
+        story.isBeingPosted = true;
+        assertThrows(TelegramDelivery.Unavailable.class, () -> tracker.execute(new TdApi.PostStory(),
+                () -> CompletableFuture.completedFuture(story)));
+        tracker.reconcile(key -> { throw new AssertionError(); }, key -> {
+            assertFalse(Thread.holdsLock(tracker));
+            var posted = new TdApi.Story();
+            posted.posterChatId = 22;
+            posted.id = 7;
+            return CompletableFuture.completedFuture(posted);
+        });
+        assertTrue(tracker.ready());
+    }
+
+    @Test void synchronousLookupFailureDoesNotStarveOtherMessages() {
+        var tracker = tracker(null);
+        var batch = new TdApi.Messages();
+        batch.messages = new TdApi.Message[]{message(1, -1, true), message(1, -2, true)};
+        var request = new TdApi.ForwardMessages();
+        request.chatId = 1;
+        request.messageIds = new long[]{10, 20};
+        assertThrows(TelegramDelivery.Unavailable.class,
+                () -> tracker.execute(request, () -> CompletableFuture.completedFuture(batch)));
+        tracker.reconcile(key -> {
+            if (key.messageId() == -1) throw new IllegalStateException("temporary read failure");
+            return CompletableFuture.completedFuture(message(1, 200, false));
+        }, key -> { throw new AssertionError(); });
+        assertFalse(tracker.ready());
+        tracker.succeeded(-1, message(1, 100, false));
+        assertTrue(tracker.ready());
+        assertEquals(2, tracker.drainConfirmed().size());
+    }
 }

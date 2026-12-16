@@ -61,6 +61,7 @@ public record ChatResponse(String id, String model, List<Choice> choices, Usage 
 
     /** Инструменты, которые модель просит вызвать. Пустой список — она не сделала ничего. */
     public List<ToolCall> toolCalls() {
+        if (truncated()) return List.of();
         return firstMessage().map(Message::toolCallsOrEmpty).orElseGet(List::of);
     }
 
@@ -72,7 +73,12 @@ public record ChatResponse(String id, String model, List<Choice> choices, Usage 
         if (choices == null || choices.isEmpty() || choices.getFirst() == null) {
             return false;
         }
-        return "length".equals(choices.getFirst().finishReason());
+        return incompleteReason(choices.getFirst().finishReason());
+    }
+
+    static boolean incompleteReason(String reason) {
+        return "length".equalsIgnoreCase(reason) || "max_tokens".equalsIgnoreCase(reason)
+                || "content_filter".equalsIgnoreCase(reason);
     }
 
     public long totalTokens() {

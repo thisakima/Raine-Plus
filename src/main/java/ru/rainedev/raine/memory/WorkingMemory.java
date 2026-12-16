@@ -47,14 +47,16 @@ public final class WorkingMemory {
      */
     public String read() {
         try {
-            if (!Files.exists(file)) {
-                return "";
-            }
-            return ModelText.unwrap(Files.readString(file, java.nio.charset.StandardCharsets.UTF_8), "things_to_remember");
+            return readNotes();
         } catch (IOException e) {
             log.warn("Не удалось прочитать рабочую память: {}", e.getMessage());
             return "";
         }
+    }
+
+    private String readNotes() throws IOException {
+        if (Files.notExists(file)) return "";
+        return ModelText.unwrap(Files.readString(file), "things_to_remember");
     }
 
     /**
@@ -75,17 +77,33 @@ public final class WorkingMemory {
     }
 
     /** Пересобирает память по свежему разговору, сохраняя незакрытые дела. */
-    public synchronized boolean update(String systemPrompt, List<Message> context) {
+    public boolean update(String systemPrompt, List<Message> context) {
+        return update(systemPrompt, context, false);
+    }
+
+    boolean updateForRecovery(String systemPrompt, List<Message> context) {
+        return update(systemPrompt, context, true);
+    }
+
+    private synchronized boolean update(String systemPrompt, List<Message> context, boolean propagateFailure) {
         if (context.isEmpty()) {
             return true;
         }
         List<Message> conversation = new ArrayList<>(context);
-        conversation.add(Message.user(buildPrompt()));
+        try {
+            conversation.add(Message.user(buildPrompt(readNotes())));
+        } catch (IOException e) {
+            // Нельзя перезаписывать заметки, если модель не видела предыдущую версию.
+            if (propagateFailure) throw new UncheckedIOException(e);
+            log.warn("Рабочая память недоступна для обновления: {}", e.getMessage());
+            return false;
+        }
 
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             String content;
             try {
                 var response = llm.chat(systemPrompt, conversation, null);
+                if (ModelText.invalidMemoryReply(response)) return false;
                 if (response.truncated()) {
                     log.warn("Рабочая память обрезана по длине, попытка {} из {}", attempt, MAX_ATTEMPTS);
                     conversation.add(Message.user("Your reply was cut off. Write a shorter things_to_remember."));
@@ -93,6 +111,7 @@ public final class WorkingMemory {
                 }
                 content = response.text();
             } catch (RuntimeException e) {
+                if (propagateFailure) throw e;
                 log.warn("Не удалось обновить рабочую память: {}", e.getMessage());
                 return false;
             }
@@ -135,14 +154,13 @@ public final class WorkingMemory {
         }
     }
 
-    private String buildPrompt() {
+    private String buildPrompt(String previous) {
         LocalDate today = LocalDate.now();
         StringBuilder prompt = new StringBuilder("""
                 Update the notes for %s to %s. Use the supplied exchanges and earlier notes as sources.
                 Return the updated notes directly as text.
                 """.formatted(DATE.format(today.minusDays(3)), DATE.format(today)));
 
-        String previous = read();
         if (!previous.isEmpty()) {
             prompt.append("""
 

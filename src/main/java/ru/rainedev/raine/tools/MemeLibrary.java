@@ -174,28 +174,10 @@ public final class MemeLibrary {
     }
 
     public Path resolve(String filename) {
-        // имя приходит от модели: «../» или абсолютный путь вывели бы за
-        // пределы коробки мемов — наружу отдаются только её файлы
-        // базу нормализуем тоже: «.» и хвостовые разделители в настройке
-        // иначе ломали бы startsWith, и все мемы выглядели бы «не найденными»
-        Path base = dir.toAbsolutePath().normalize();
-        Path p = base.resolve(filename).normalize();
-        // сам каталог (filename = "" или ".") — тоже отказ, а не «пропуск».
-        // getParent() бывает null, если путь нормализовался в корень ФС
-        // (filename="/"): тогда getParent().startsWith — NPE
-        Path parent = p.getParent();
-        if (p.equals(base) || parent == null || !parent.startsWith(base)) {
-            return null;
-        }
-        // наружу отдаются только сохранённые мемы: index.txt и случайные
-        // файлы в каталоге — не «выбор из коробки» (по ним утекал индекс)
-        String name = p.getFileName().toString();
         synchronized (entries) {
-            if (!entries.containsKey(name)) {
-                return null;
-            }
+            if (!entries.containsKey(filename)) return null;
         }
-        return Files.isRegularFile(p) ? p : null;
+        return TelegramTools.mediaFile(dir.toAbsolutePath().normalize(), filename);
     }
 
     public boolean isEmpty() {
@@ -264,7 +246,7 @@ public final class MemeLibrary {
     private static String extensionOf(Path file, TdApi.MessageContent content) {
         String name = file.getFileName().toString();
         int dot = name.lastIndexOf('.');
-        if (dot >= 0 && dot < name.length() - 1) {
+        if (dot >= 0 && name.substring(dot + 1).matches("[A-Za-z0-9]{1,12}")) {
             return name.substring(dot);
         }
         if (content instanceof TdApi.MessageVideo) {
@@ -281,18 +263,23 @@ public final class MemeLibrary {
             return;
         }
         try {
+            boolean complete = true;
             for (String line : Files.readAllLines(index, StandardCharsets.UTF_8)) {
                 int sep = line.indexOf('\t');
                 if (sep <= 0) {
+                    if (!line.isBlank()) complete = false;
                     continue;
                 }
                 String name = line.substring(0, sep);
                 String desc = line.substring(sep + 1);
-                if (Files.exists(dir.resolve(name))) {
+                if (TelegramTools.mediaFile(dir, name) != null) {
                     entries.put(name, desc);
+                } else {
+                    complete = false;
                 }
             }
-            reconcileOrphans();
+            // При частично повреждённом индексе не удаляем незнакомые файлы.
+            if (complete) reconcileOrphans();
             log.info("Коробка мемов: {} шт.", entries.size());
         } catch (IOException e) {
             log.warn("Не удалось прочитать индекс мемов: {}", e.getMessage());
@@ -310,9 +297,9 @@ public final class MemeLibrary {
      */
     private void reconcileOrphans() {
         try (var files = Files.list(dir)) {
-            var names = files.filter(java.nio.file.Files::isRegularFile)
+            var names = files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
                     .map(p -> p.getFileName().toString())
-                    .filter(name -> !name.equals("index.txt"))
+                    .filter(name -> !name.startsWith(".") && !name.equals("index.txt"))
                     .toList();
             if (entries.isEmpty() && !names.isEmpty()) {
                 log.warn("Индекс мемов пуст, а файлов {} — не трогаю их: возможно, индекс обрезан", names.size());

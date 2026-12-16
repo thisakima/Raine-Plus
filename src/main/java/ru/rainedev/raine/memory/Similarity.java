@@ -30,13 +30,24 @@ public final class Similarity {
         if (a.length != b.length || a.length == 0) {
             return -1;   // после приведения это даст ноль
         }
+        // Масштаб не меняет косинус. Нормируем до умножения, иначе квадраты
+        // конечных компонент могут переполниться или округлиться до нуля.
+        double scaleA = 0;
+        double scaleB = 0;
+        for (int i = 0; i < a.length; i++) {
+            scaleA = Math.max(scaleA, Math.abs(a[i]));
+            scaleB = Math.max(scaleB, Math.abs(b[i]));
+        }
+        if (scaleA == 0 || scaleB == 0 || !Double.isFinite(scaleA) || !Double.isFinite(scaleB)) return -1;
         double dot = 0;
         double normA = 0;
         double normB = 0;
         for (int i = 0; i < a.length; i++) {
-            dot += a[i] * b[i];
-            normA += a[i] * a[i];
-            normB += b[i] * b[i];
+            double x = a[i] / scaleA;
+            double y = b[i] / scaleB;
+            dot += x * y;
+            normA += x * x;
+            normB += y * y;
         }
         if (normA == 0 || normB == 0 || !Double.isFinite(dot)
                 || !Double.isFinite(normA) || !Double.isFinite(normB)) {

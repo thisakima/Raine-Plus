@@ -110,7 +110,7 @@ public final class Journal {
      */
     public List<Page> recent(int limit) {
         List<Page> pages = new ArrayList<>();
-        if (!Files.isDirectory(dir)) {
+        if (limit <= 0 || !Files.isDirectory(dir)) {
             return pages;
         }
         try (Stream<Path> files = Files.list(dir)) {
@@ -118,8 +118,10 @@ public final class Journal {
             // и молча уменьшал число возвращённых страниц
             files.filter((Path p) -> p.getFileName().toString().matches("\\d{4}-\\d{2}-\\d{2}\\.md"))
                     .sorted(Comparator.<Path, String>comparing(p -> p.getFileName().toString()).reversed())
+                    .map(this::read)
+                    .flatMap(Optional::stream)
                     .limit(limit)
-                    .forEach(p -> read(p).ifPresent(pages::add));
+                    .forEachOrdered(pages::add);
         } catch (IOException | java.io.UncheckedIOException e) {
             // ошибка чтения каталога приходит из Stream уже обёрнутой в
             // UncheckedIOException; без неё «продолжаем жить» не работало

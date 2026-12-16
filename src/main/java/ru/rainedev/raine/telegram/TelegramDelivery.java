@@ -603,17 +603,22 @@ public final class TelegramDelivery {
     public void reconcile(java.util.function.Function<MessageKey, CompletableFuture<TdApi.Message>> lookup,
                           java.util.function.Function<MessageKey, CompletableFuture<TdApi.Story>> storyLookup) {
         List<MessageKey> pending;
+        List<MessageKey> pendingStories;
         synchronized (this) {
             pending = entries.values().stream().filter(TelegramDelivery::unresolved)
                     .filter(e -> !e.kind().equals("PostStory"))
                     .flatMap(e -> e.messages().stream()).distinct().toList();
-            entries.values().stream().filter(TelegramDelivery::unresolved).filter(e -> e.kind().equals("PostStory"))
-                    .flatMap(e -> e.messages().stream()).forEach(key -> storyLookup.apply(key).thenAccept(story -> {
-                        if (!story.isBeingPosted) storySucceeded((int) key.messageId(), story);
-                    }).exceptionally(error -> {
-                        // «not found» — окончательный ответ: история протухла
-                        // (>24 ч оффлайна) или удалена. Вечный UNKNOWN блокировал
-                        // бы все исходящие навсегда; фиксируем провал.
+            pendingStories = entries.values().stream().filter(TelegramDelivery::unresolved)
+                    .filter(e -> e.kind().equals("PostStory"))
+                    .flatMap(e -> e.messages().stream()).distinct().toList();
+        }
+        // Сетевой запрос и ожидание throttle не должны задерживать обновления TDLib.
+        for (MessageKey key : pendingStories) {
+            readForReconciliation(storyLookup, key).thenAccept(story -> {
+                if (story.posterChatId == key.chatId() && !story.isBeingPosted) {
+                    storySucceeded((int) key.messageId(), story);
+                }
+            }).exceptionally(error -> {
                 if (isDefinitiveMiss(error)) {
                     // Временный id истории TDLib заменяет настоящим, и после
                     // рестарта GetStory по старому id законно отвечает 404.
@@ -629,14 +634,15 @@ public final class TelegramDelivery {
                         storyFailed(key.chatId(), (int) key.messageId(), "story not found during reconcile");
                     }
                 } else {
-                            log.warn("Cannot reconcile story chat={}, id={}; outcome remains unconfirmed",
-                                    key.chatId(), key.messageId());
-                        }
-                        return null;
-                    }));
+                    log.warn("Cannot reconcile story chat={}, id={}; outcome remains unconfirmed",
+                            key.chatId(), key.messageId());
+                }
+                return null;
+            });
         }
         for (MessageKey key : pending) {
-            lookup.apply(key).thenAccept(message -> {
+            readForReconciliation(lookup, key).thenAccept(message -> {
+                if (message.chatId != key.chatId()) return;
                 if (message.sendingState == null) succeeded(key.messageId(), message);
                 else if (message.sendingState instanceof TdApi.MessageSendingStateFailed)
                     failed(key.chatId(), key.messageId(), "TDLib reports sending failed");
@@ -660,6 +666,16 @@ public final class TelegramDelivery {
                 }
                 return null;
             });
+        }
+    }
+
+    private static <T> CompletableFuture<T> readForReconciliation(
+            java.util.function.Function<MessageKey, CompletableFuture<T>> lookup, MessageKey key) {
+        try {
+            return java.util.Objects.requireNonNull(lookup.apply(key));
+        } catch (RuntimeException failure) {
+            // Отказ на одном id (в том числе до создания future) не отменяет сверку остальных.
+            return CompletableFuture.failedFuture(failure);
         }
     }
 

@@ -8,6 +8,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ru.rainedev.raine.storage.AtomicFiles;
 
 /**
  * Полная запись разговора с моделью: что ушло и что вернулось.
@@ -45,17 +46,22 @@ public final class Transcript {
         if (!enabled) {
             return;
         }
+        savePair(directory, request, response);
+    }
+
+    static synchronized void savePair(Path dir, JsonNode request, String response) {
         // миллисекунды не гарантируют уникальность: два вызова в одну мс
         // перезаписывали бы друг друга
         String stamp = LocalDateTime.now().format(STAMP) + "-"
                 + java.util.UUID.randomUUID().toString().substring(0, 8);
         try {
-            Files.createDirectories(directory);
-            Files.writeString(directory.resolve(stamp + ".0request.json"), request.toPrettyString());
-            Files.writeString(directory.resolve(stamp + ".1response.json"), response);
+            // Файлы содержат личную переписку. На POSIX временный файл
+            // AtomicFiles доступен только владельцу и заменяется целиком.
+            AtomicFiles.writeString(dir.resolve(stamp + ".0request.json"), request.toPrettyString());
+            AtomicFiles.writeString(dir.resolve(stamp + ".1response.json"), response);
             // trim ПОСЛЕ записи: раньше он резал до 400 и тут же добавлял
             // новую пару, поэтому в каталоге всегда оставалась 401
-            trim(directory);
+            trim(dir);
         } catch (IOException | RuntimeException e) {
             // запись разговора — удобство, а не условие работы; runtime сюда
             // попадает из Files.list при сбое каталога (UncheckedIOException)

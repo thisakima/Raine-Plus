@@ -944,15 +944,21 @@ def cmd_tab_open(req):
     return {"ok": True, "url": pg.url, "title": _page_title(pg)}
 
 
+def _tab_index(value, count):
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        value = int(value.strip())
+    if type(value) is not int or not 0 <= value < count:
+        raise ValueError(f"нет вкладки {value}: всего {count}")
+    return value
+
+
 def cmd_tab_switch(req):
     """Переключиться на вкладку по номеру из списка tabs (с нуля)."""
     global current_page
     page()   # оживить браузер, если он упал
     with state_lock:
         pages = list(context.pages)
-        idx = int(req.get("index", -1))
-        if idx < 0 or idx >= len(pages):
-            raise ValueError(f"нет вкладки {idx}: всего {len(pages)}")
+        idx = _tab_index(req.get("index"), len(pages))
         target = pages[idx]
         target.bring_to_front()
         current_page = target
@@ -966,9 +972,7 @@ def cmd_tab_close(req):
     with state_lock:
         pages = list(context.pages)
         if "index" in req:
-            idx = int(req["index"])
-            if idx < 0 or idx >= len(pages):
-                raise ValueError(f"нет вкладки {idx}: всего {len(pages)}")
+            idx = _tab_index(req["index"], len(pages))
             target = pages[idx]
         else:
             target = current_page or (pages[-1] if pages else None)
@@ -1225,38 +1229,39 @@ def cmd_download(req):
             raise RuntimeError(f"за {int(timeout)} с файл не начал скачиваться — "
                                "похоже, этот элемент не ведёт на файл") from e
         raise
-    suggested = download.suggested_filename
-    # Имя приходит от сайта (Content-Disposition) и может содержать «../» или
-    # быть абсолютным путём: без чистки страница записала бы файл куда угодно.
-    name = os.path.basename(suggested.replace("\\", "/")) or "download"
-    if name in (".", ".."):
-        name = "download"
-    base = pathlib.Path(req.get("dir") or os.path.expanduser("~/Downloads")).expanduser()
-    base.mkdir(parents=True, exist_ok=True)
-    target = (base / name).resolve()
-    if not target.is_relative_to(base.resolve()):
-        raise RuntimeError("имя скачанного файла указывает за пределы каталога")
-    # не затираем то, что уже лежит на диске
-    if target.exists():
-        stem, suffix = target.stem, target.suffix
-        for n in range(2, 1000):
-            candidate = target.with_name(f"{stem}-{n}{suffix}")
-            if not candidate.exists():
-                target = candidate
-                break
-        # 998 занятых имён — не повод молча перезаписать первое: даём
-        # уникальное имя, как это сделал бы браузер при скачивании
-        if target.exists():
-            target = target.with_name(f"{stem}-{time.time_ns()}{suffix}")
-    download.save_as(str(target))
-    # Playwright хранит вторую полную копию в /tmp/playwright-artifacts-* до
-    # закрытия контекста, а контекст тут живёт весь запуск: большое видео
-    # удваивало занятое место (часто tmpfs → RAM).
     try:
-        download.delete()
-    except Exception:
-        pass
-    return {"ok": True, "path": str(target), "filename": target.name}
+        suggested = download.suggested_filename or "download"
+        name = os.path.basename(suggested.replace("\\", "/")) or "download"
+        if name in (".", ".."):
+            name = "download"
+        base = pathlib.Path(req.get("dir") or os.path.expanduser("~/Downloads")).expanduser().resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        # Резервируем имя без перезаписи: параллельная загрузка могла занять
+        # его между exists() и save_as(). Ссылки тоже считаются занятыми.
+        target = base / name
+        stem, suffix = target.stem, target.suffix
+        for n in range(1, 1001):
+            if n > 1:
+                target = base / f"{stem}-{n if n < 1000 else time.time_ns()}{suffix}"
+            try:
+                target.touch(mode=0o600, exist_ok=False)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError("не удалось подобрать имя скачанного файла")
+        try:
+            download.save_as(str(target))
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return {"ok": True, "path": str(target), "filename": target.name}
+    finally:
+        # Убираем временную копию Playwright и при ошибке сохранения.
+        try:
+            download.delete()
+        except Exception:
+            pass
 
 
 # ── закладки ──
@@ -1426,17 +1431,17 @@ def process_line(sock, line):
         req = json.loads(line)
         # Без верного токена не выполняем ничего: команды приходят только от
         # Java, а не от любого локального клиента/страницы на loopback.
-        token = req.get("token")
-        if not isinstance(token, str) or not hmac.compare_digest(token, COMMAND_TOKEN):
-            send_json(sock, {"error": "unauthorized"})
-            return True
-        action = req.get("action")
-        fn = COMMANDS.get(action)
-        if fn is None:
-            result = {"error": f"unknown action: {action}"}
+        token = req.get("token") if isinstance(req, dict) else None
+        if not isinstance(token, str) or not hmac.compare_digest(token.encode(), COMMAND_TOKEN.encode()):
+            result = {"error": "unauthorized"}
         else:
-            result = fn(req)
-            result["action"] = action
+            action = req.get("action")
+            fn = COMMANDS.get(action)
+            if fn is None:
+                result = {"error": f"unknown action: {action}"}
+            else:
+                result = fn(req)
+                result["action"] = action
     except Exception as e:
         traceback.print_exc()
         result = {"error": str(e), "trace": traceback.format_exc()[-500:]}
@@ -1578,6 +1583,10 @@ def serve(server):
             except (OSError, ValueError) as e:
                 # закрытый извне дескриптор роняет select: мост не должен
                 # из-за этого умирать вместе с браузером
+                for sock in list(clients):
+                    if sock.fileno() < 0:
+                        clients.discard(sock)
+                        buffers.pop(sock, None)
                 print(f"[ffbridge] select failed: {e}", flush=True)
                 time.sleep(0.05)
                 continue

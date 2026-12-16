@@ -5,7 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -134,15 +135,15 @@ public final class SleepConsolidation {
                 break;
             }
             int saved = stored.saved();
-            try {
-                retire(group);
-            } catch (RuntimeException failure) {
-                // старые записи остались активными, а новые уже сохранены:
-                // после reload() дневник задвоился — откатываем замены
-                rollback(stored.created(), group);
-                log.warn("Архивация не удалась ({}): замены откатились, открываю журнал сна для ручного разбора",
-                        failure.getMessage());
-                continue;
+            synchronized (diary) {
+                var moved = new LinkedHashMap<Path, Path>();
+                try {
+                    retire(group, moved);
+                } catch (IOException | RuntimeException failure) {
+                    rollback(stored.created(), moved);
+                    log.warn("Архивация не удалась ({}), откатываю замены", failure.getMessage());
+                    continue;
+                }
             }
             reviewed += group.size();
             log.info("Во сне пересмотрено {} записей, на их месте {}", group.size(), saved);
@@ -175,12 +176,9 @@ public final class SleepConsolidation {
         group.add(target);
 
         int length = target.body().length();
-        // query() отдаёт записи по ranking (близость с тускнением), а порог
-        // здесь — по чистой близости. Без пересортировки break останавливал
-        // перебор раньше, чем доходил до старых, но действительно близких
-        // записей: они стоят ниже свежих слабых.
-        List<Diary.Match> relatedMatches = new ArrayList<>(diary.query(target.embedding()));
-        relatedMatches.sort(java.util.Comparator.comparingDouble(Diary.Match::relatedness).reversed());
+        // queryAll уже упорядочен по близости и не пересчитывает векторы
+        // всего дневника по сети в обход бюджета ночного пересмотра.
+        List<Diary.Match> relatedMatches = diary.queryAll(target.embedding());
         for (Diary.Match match : relatedMatches) {
             // нечисловая близость (битая запись) не должна ни проходить порог,
             // ни сбивать сортировку — просто пропускаем её
@@ -193,10 +191,8 @@ public final class SleepConsolidation {
             if (match.relatedness() < MIN_RELATEDNESS) {
                 break;   // список отсортирован по связности — дальше только хуже
             }
-            if (length > maxBodyLength && group.size() >= 3) {
-                break;
-            }
             DiaryEntry related = match.entry();
+            if (related.body().length() > maxBodyLength - length) continue;
             if (related.id().equals(target.id()) || related.metadata().confidence() >= FACT) {
                 continue;
             }
@@ -233,6 +229,7 @@ public final class SleepConsolidation {
                           + "more briefly: fewer and shorter entries, same facts and format.";
                 var response = llm.chat(prompt.get(), List.of(Message.user(body + retryHint)), null);
                 tokens += response.totalTokens();
+                if (ModelText.invalidMemoryReply(response)) return "";
                 if (response.truncated()) {
                     // Обрезанный ответ нельзя класть на место старых записей:
                     // retire() убрал бы целые воспоминания ради половины.
@@ -260,16 +257,16 @@ public final class SleepConsolidation {
      * заархивированное обратно и стирает только что созданные замены. После неё
      * дневник ровно в том виде, в каком был до пересмотра этой группы.
      */
-    private void rollback(List<DiaryEntry> created, List<DiaryEntry> retired) {
-        for (DiaryEntry entry : retired) {
-            Path active = diary.directory().resolve(entry.id() + ".md");
-            Path archived = archive.resolve(entry.id() + ".md");
+    private void rollback(List<DiaryEntry> created, Map<Path, Path> moved) {
+        for (var entry : moved.entrySet()) {
+            Path active = entry.getKey();
+            Path archived = entry.getValue();
             try {
                 if (!Files.exists(active) && Files.exists(archived)) {
                     Files.move(archived, active);
                 }
             } catch (IOException e) {
-                log.warn("Не удалось вернуть запись {} из архива: {}", entry.id(), e.getMessage());
+                log.warn("Не удалось вернуть запись {} из архива: {}", active, e.getMessage());
             }
         }
         for (DiaryEntry entry : created) {
@@ -373,30 +370,19 @@ public final class SleepConsolidation {
      * переписывает память необратимо, и возможность вернуться назад дороже
      * места на диске.
      */
-    private void retire(List<DiaryEntry> group) {
-        List<DiaryEntry> retiring = group.stream()
-                .filter(entry -> entry.metadata().confidence() < FACT)
-                .toList();
-        // Снимаем с учёта ДО движения файлов: пока запись числится в diary,
-        // конкурентные take()/use()/withEmbedding могут записать её файл
-        // обратно, и reload() в конце воскресит её рядом с архивной копией.
-        for (DiaryEntry entry : retiring) {
-            diary.remove(entry.id());
-        }
-        for (DiaryEntry entry : retiring) {
-            try {
-                Files.createDirectories(archive);
-                Path file = diary.directory().resolve(entry.id() + ".md");
-                if (Files.exists(file)) {
-                    Files.move(file, archive.resolve(entry.id() + ".md"), StandardCopyOption.REPLACE_EXISTING);
-                }
-            } catch (IOException e) {
-                // файлы, оставшиеся на месте, возвращаем в память — состояние
-                // на диске остаётся согласованным; run.rollback вернёт архивные
-                diary.reload();
-                log.warn("Не удалось убрать запись {} в архив: {}", entry.id(), e.getMessage());
-                throw new RuntimeException("Архивация прервана: " + entry.id(), e);
+    private void retire(List<DiaryEntry> group, Map<Path, Path> moved) throws IOException {
+        Files.createDirectories(archive);
+        for (DiaryEntry entry : group) {
+            if (entry.metadata().confidence() >= FACT) continue;
+            Path file = diary.directory().resolve(entry.id() + ".md");
+            Path destination = archive.resolve(file.getFileName());
+            // Старый архив может содержать тот же секундный id. Сохраняем обе версии.
+            if (Files.exists(destination, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                destination = archive.resolve(entry.id() + "-" + java.util.UUID.randomUUID() + ".md");
             }
+            Files.move(file, destination);
+            moved.put(file, destination);
+            diary.remove(entry.id());
         }
     }
 }

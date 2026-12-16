@@ -110,8 +110,24 @@ public final class LifeLoop {
     private java.util.function.Supplier<String> deliveryFacts = () -> "";
     private Runnable onReconnect = () -> {};
     private java.util.function.Consumer<Notification> onNotificationHandled = n -> {};
-    private java.util.function.BiConsumer<Notification, RuntimeException> onNotificationFailed = (n, e) -> {};
+    private java.util.function.BiPredicate<Notification, RuntimeException> onNotificationFailed = (n, e) -> false;
     private Runnable onMomentEnded = () -> {};
+    private Runnable beforeMoment = () -> {};
+    private Duration retryPause = Duration.ofSeconds(10);
+
+    static final class QueueFull extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        QueueFull(String message) { super(message); }
+    }
+
+    void retryPause(Duration pause) { retryPause = pause; }
+
+    /** Обработчик сообщает, какие уведомления будут показаны повторно. */
+    public void recoverNotifications(NotificationRecovery recovery) {
+        beforeMoment = recovery::replay;
+        onNotificationFailed = recovery::failed;
+    }
+
     private Runnable onContextOverflow = () -> {};
 
     /** Поставщик ВСЕХ инструментов для текущего момента. */
@@ -148,6 +164,12 @@ public final class LifeLoop {
      * Зовётся в начале каждого момента — как maybeRest() в старом цикле.
      */
     private Runnable restTick = () -> {};
+    private java.util.function.BooleanSupplier resting = () -> false;
+
+    /** Панель уходит спать на отдельном потоке. На время сна приостанавливаем и решения. */
+    public void restState(java.util.function.BooleanSupplier resting) {
+        this.resting = resting;
+    }
 
     /** Как разбудить её, если она спит (Rest.wakeUp), не запуская новый отдых. */
     private Runnable wakeHook = () -> {};
@@ -264,6 +286,11 @@ public final class LifeLoop {
                     interruptedNotifications.clear();
                     return;
                 }
+                while (!stopping && resting.getAsBoolean()) {
+                    phase = "resting";
+                    Thread.sleep(Duration.ofMillis(200));
+                }
+                if (stopping) return;
                 // Просьба разбудить уже исполнена: этот момент и есть пробуждение.
                 wakeRequested = false;
 
@@ -276,10 +303,11 @@ public final class LifeLoop {
                     // как в NotificationLoop: реакция на переподключение только
                     // когда связь действительно есть, иначе catchUp упадёт впустую
                     onReconnect.run();
-                    if (!sameTransport(true, generation)) continue;
+                    if (!canContinue(true, generation)) continue;
                     transportGeneration = generation;
                 }
                 bindGen.accept(generation);
+                beforeMoment.run();
 
                 // Сначала поднимаем свежие входящие: ответ собеседника мог отменить напоминание.
                 if (transportUp) {
@@ -339,7 +367,7 @@ public final class LifeLoop {
                 // в дневник не копим — иначе память забьётся болтовнёй с собой.
                 boolean hadActivity = false;
                 boolean usedTools = false;
-                boolean transportChanged = false;
+                boolean momentInterrupted = false;
                 int step = 0;
                 int unusableReplies = 0;
                 int privateReplies = 0;
@@ -348,8 +376,8 @@ public final class LifeLoop {
                 try {
                 for (; step < MAX_STEPS_PER_MOMENT && !momentDone; step++) {
                     if (stopping) break;
-                    transportChanged = !sameTransport(transportUp, generation);
-                    if (transportChanged) break;
+                    momentInterrupted = !canContinue(transportUp, generation);
+                    if (momentInterrupted) break;
                     if (estimatedTokens(snapshot.subList(
                             Math.min(lastHeaderSize, snapshot.size()), snapshot.size())) >= contextTokenLimit) break;
 
@@ -367,10 +395,11 @@ public final class LifeLoop {
                     // решала бы утро по вечернему времени)
                     refreshCurrentTime(snapshot);
                     // Один и тот же бюджет модели для браузера, Telegram и остальных действий.
+                    if (stopping || (momentInterrupted = !canContinue(transportUp, generation))) break;
                     ChatResponse response = llm.chat(system, snapshot, toolSchema);
                     consecutiveOverflows = 0;
-                    transportChanged = !sameTransport(transportUp, generation);
-                    if (stopping || transportChanged) break;
+                    momentInterrupted = !canContinue(transportUp, generation);
+                    if (stopping || momentInterrupted) break;
                     List<ToolCall> calls = response.toolCalls();
                     String text = response.text();
                     boolean truncated = response.truncated();
@@ -436,7 +465,7 @@ public final class LifeLoop {
                     try {
                         phase = "acting";
                         results = tools.invoke(calls, appeared -> tools.add(appeared),
-                                () -> !stopping && sameTransport(transportUp, generation),
+                                () -> !stopping && canContinue(transportUp, generation),
                                 () -> waitSeconds[0] >= 0);
                     } catch (Toolbox.PartialFailure e) {
                         snapshot.add(response.firstMessage().orElseThrow());
@@ -520,7 +549,7 @@ public final class LifeLoop {
                     }
                 }
 
-                transportChanged |= !sameTransport(transportUp, generation);
+                momentInterrupted |= !canContinue(transportUp, generation);
                 // остановка проверяется первой: при одновременной смене
                 // транспорта уведомления уходили в interruptedNotifications,
                 // а цикл тут же завершался — ни обработаны, ни сохранены
@@ -531,7 +560,7 @@ public final class LifeLoop {
                     lost.addAll(snapshotNotifications);
                     interruptedNotifications.clear();
                     failNotifications(lost, new RuntimeException("Stopping"));
-                } else if (transportChanged) {
+                } else if (momentInterrupted) {
                     // Вернём только уведомления: старые вызовы инструментов не повторяем.
                     interruptedNotifications.addAll(snapshotNotifications);
                 } else {
@@ -595,7 +624,7 @@ public final class LifeLoop {
                 if (stopping) break;
                 phase = "waiting";
                 long idleSec;
-                if (transportChanged) {
+                if (momentInterrupted) {
                     continue;
                 } else if (waitSeconds[0] >= 0) {
                     idleSec = Math.max(60, waitSeconds[0]);
@@ -638,7 +667,14 @@ public final class LifeLoop {
                 List<Notification> failed = new ArrayList<>(interruptedNotifications);
                 failed.addAll(snapshotNotifications);
                 interruptedNotifications.clear();
-                failNotifications(failed, e);
+                boolean replaying = failNotifications(failed, e);
+                // Если модель даже не ответила, повторно показанные уведомления
+                // попадут в память на успешном шаге. Ответы и результаты действий
+                // всегда сохраняем, даже если сеть оборвалась на следующем шаге.
+                if (replaying && liveTail(momentSnapshot).stream().allMatch(m -> m.role() == Message.Role.USER)) {
+                    momentSnapshot = List.of();
+                    setCurrentContext(momentSnapshot);
+                }
                 if (stopping || Thread.currentThread().isInterrupted()) {
                     // Контекст заберёт поток завершения. Прерванный поток
                     // не должен снимать его перед записью через FileChannel.
@@ -673,13 +709,13 @@ public final class LifeLoop {
                 // 401/402 (ключ/баланс) и повторяющееся переполнение контекста
                 // повтором каждые 10 секунд не лечатся — это только шторм
                 // запросов и логов. Ждём дольше, оператор успевает увидеть.
-                long pauseSeconds = 300;
+                Duration pause = Duration.ofMinutes(5);
                 if (!(e instanceof LlmFailure failure && failure.requiresOperator())
                         && consecutiveOverflows < 3) {
-                    pauseSeconds = 10;
+                    pause = retryPause;
                 }
                 try {
-                    Thread.sleep(Duration.ofSeconds(pauseSeconds));
+                    Thread.sleep(pause);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return;
@@ -713,13 +749,13 @@ public final class LifeLoop {
         }
     }
 
-    private boolean sameTransport(boolean up, long generation) {
-        return transportAvailable.getAsBoolean() == up && (!up || transportGen.getAsLong() == generation);
+    private boolean canContinue(boolean up, long generation) {
+        return !resting.getAsBoolean() && transportAvailable.getAsBoolean() == up && (!up || transportGen.getAsLong() == generation);
     }
 
     private void waitForNextMoment(long idleMillis, boolean transportUp, long generation) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, idleMillis));
-        while (!stopping && sameTransport(transportUp, generation)) {
+        while (!stopping && canContinue(transportUp, generation)) {
             // Панель/звонок просят проснуться: не ждём, пока истечёт #wait.
             if (wakeRequested) {
                 wakeRequested = false;
@@ -738,7 +774,7 @@ public final class LifeLoop {
                 synchronized (incoming) {
                     returned = incoming.offerFirst(next);
                 }
-                if (!returned) failNotifications(List.of(next), new RuntimeException("Queue full"));
+                if (!returned) failNotifications(List.of(next), new QueueFull("Queue full"));
                 return;
             }
         }
@@ -908,6 +944,8 @@ public final class LifeLoop {
             if (message.content() != null) {
                 chars += message.content().length();
             }
+            // reasoning_content тоже отправляется шлюзу на каждом шаге.
+            if (message.reasoningContent() != null) chars += message.reasoningContent().length();
             for (ToolCall call : message.toolCallsOrEmpty()) {
                 if (call.name() != null) chars += call.name().length();
                 if (call.arguments() != null) chars += call.arguments().length();
@@ -1234,15 +1272,24 @@ public final class LifeLoop {
     /** Добавить входящее уведомление в очередь (не блокирует, просто копится). */
     public void submit(Notification notification) {
         if (!trySubmit(notification)) {
-            failNotifications(List.of(notification), new RuntimeException(stopping ? "Stopping" : "Queue full"));
+            failNotifications(List.of(notification), stopping ? new RuntimeException("Stopping") : new QueueFull("Queue full"));
         }
     }
 
     /** Повтор из pending при отказе оставляет исходный файл на месте. */
     public boolean trySubmit(Notification notification) {
         synchronized (incoming) {
-            return !stopping && incoming.offer(notification);
+            if (stopping) return false;
+            String tag = notification.pendingFile() == null ? null : chatNoticeTag(notification);
+            // Восстановление идёт после catch-up. Старая копия не должна
+            // вытеснить более свежее превью при дедупликации по чату.
+            if (tag == null || incoming.stream().noneMatch(n ->
+                    n.pendingFile() == null && tag.equals(chatNoticeTag(n)))) {
+                return incoming.offer(notification);
+            }
         }
+        onNotificationHandled.accept(notification);
+        return true;
     }
 
     /** Принудительно разбудить для обработки (например, пришло сообщение). */
@@ -1258,18 +1305,21 @@ public final class LifeLoop {
     }
 
     /** Отдать уведомления обработчику сбоя, не теряя их из-за его собственной ошибки. */
-    private void failNotifications(List<Notification> notifications, RuntimeException cause) {
+    private boolean failNotifications(List<Notification> notifications, RuntimeException cause) {
+        boolean retryAll = !notifications.isEmpty();
         // Обработчик пишет через FileChannel. С выставленным флагом прерывания
         // даже первая запись завершается ClosedByInterruptException.
         boolean interrupted = Thread.interrupted();
         try {
             for (Notification n : notifications) {
                 try {
-                    onNotificationFailed.accept(n, cause);
+                    retryAll &= onNotificationFailed.test(n, cause);
                 } catch (RuntimeException e) {
+                    retryAll = false;
                     log.error("Не удалось сохранить уведомление", e);
                 }
             }
+            return retryAll;
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
@@ -1322,8 +1372,8 @@ public final class LifeLoop {
             }
         }
         if (rejected != null) {
-            failNotifications(List.of(rejected), new RuntimeException(
-                    stopping ? "Stopping" : "Evicted by urgent notification"));
+            failNotifications(List.of(rejected), stopping
+                    ? new RuntimeException("Stopping") : new QueueFull("Evicted by urgent notification"));
         }
     }
 
@@ -1358,13 +1408,11 @@ public final class LifeLoop {
     /** Текущий контекст (для панели и JournalWriter). */
     public List<Message> context() {
         synchronized (memoryAccumulator) {
-            if (!memoryAccumulator.isEmpty()) {
-                List<Message> combined = new ArrayList<>(memoryAccumulator);
-                combined.addAll(currentContext);
-                return List.copyOf(combined);
-            }
+            if (memoryAccumulator.isEmpty()) return List.copyOf(currentContext);
+            List<Message> combined = new ArrayList<>(memoryAccumulator);
+            combined.addAll(currentContext);
+            return List.copyOf(combined);
         }
-        return List.copyOf(currentContext);
     }
 
     /** Снимает контекст и тут же очищает его — одной операцией, чтобы
@@ -1377,6 +1425,13 @@ public final class LifeLoop {
             memoryAccumulator.clear();
             currentContext = new ArrayList<>();
             return List.copyOf(taken);
+        }
+    }
+
+    /** Вернуть снятый разговор, если не удалось даже записать страховочную копию. */
+    public void restoreContext(List<Message> taken) {
+        synchronized (memoryAccumulator) {
+            memoryAccumulator.addAll(0, taken);
         }
     }
 
@@ -1459,7 +1514,10 @@ public final class LifeLoop {
     }
 
     public void onNotificationFailed(java.util.function.BiConsumer<Notification, RuntimeException> cb) {
-        this.onNotificationFailed = (n, e) -> cb.accept(n, e);
+        this.onNotificationFailed = (n, e) -> {
+            cb.accept(n, e);
+            return false;
+        };
     }
 
     /** Недавние страницы личного дневника — подмешиваются в контекст момента. */

@@ -308,17 +308,39 @@ def _split_llm_keys(raw):
 
 
 def _billing_refusal(status, text):
-    """Отказ относится к ключу, а не к запросу: 401/402 и биллинговый 403.
+    """Отказ ключа при 401/402, биллинговом 403 или исчерпанной квоте при 429.
 
     403 бывает и модерационным, и географическим — выключать ключ из-за
     отказа на конкретный запрос нельзя, поэтому ищем явный биллинг/quota.
     """
     if status in (401, 402):
         return True
+    low = (text or "").lower()
+    if status == 429:
+        return "insufficient_quota" in low or "quota exceeded" in low
     if status == 403:
-        low = (text or "").lower()
-        return any(word in low for word in ("quota", "billing", "balance", "payment", "credit"))
+        return any(word in low for word in ("quota", "billing", "balance", "payment", "credit",
+                                             "баланс", "оплат", "средств", "квот", "кредит"))
     return False
+
+
+def _embedded_billing_failure(packet):
+    """Некоторые шлюзы передают отказ ключа внутри HTTP 200 или события SSE."""
+    error = packet.get("error") if isinstance(packet, dict) else None
+    if not isinstance(error, dict):
+        return False
+    code = str(error.get("code", "")).lower()
+    if code in ("invalid_api_key", "insufficient_quota"):
+        return True
+    try:
+        status = int(error.get("status", code))
+    except (ValueError, TypeError):
+        return False
+    return _billing_refusal(status, str(error))
+
+
+def _auth_headers(key):
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 class KeyRing:
@@ -936,13 +958,13 @@ class CallSession:
                 pass
 
         threading.Thread(target=_warm, args=(self.http, HEARING_BASE_URL,
-                                             {"Authorization": f"Bearer {HEARING_API_KEY}"}),
+                                             _auth_headers(HEARING_API_KEY)),
                          daemon=True, name=f"warm-stt-{self.call_id}").start()
         threading.Thread(target=_warm, args=(self.http, LLM_BASE_URL,
-                                             {"Authorization": f"Bearer {LLM_API_KEY}"}),
+                                             _auth_headers(LLM_API_KEY)),
                          daemon=True, name=f"warm-llm-{self.call_id}").start()
         threading.Thread(target=_warm, args=(self.http_tts, VOICE_BASE_URL,
-                                             {"Authorization": f"Bearer {VOICE_API_KEY}"}),
+                                             _auth_headers(VOICE_API_KEY)),
                          daemon=True, name=f"warm-tts-{self.call_id}").start()
 
     def _finish_utterance(self):
@@ -1432,7 +1454,7 @@ class CallSession:
             print(f"[CallSession {self.call_id}] STT encode error: {e}", flush=True)
             return ""
 
-        headers = {"Authorization": f"Bearer {HEARING_API_KEY}"}
+        headers = _auth_headers(HEARING_API_KEY)
         model_name = HEARING_MODEL.lower()
         if "gemini" in model_name or ("qwen" in model_name and "omni" in model_name):
             payload = {
@@ -1533,13 +1555,24 @@ class CallSession:
                 try:
                     files = {"file": ("audio.wav", wav, "audio/wav")}
                     data = {"model": model, "language": HEARING_LANGUAGE}
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_models = True
+                        break
                     res = self.http.post(f"{HEARING_BASE_URL}/audio/transcriptions",
-                                        headers=headers, files=files, data=data, timeout=15)
+                                        headers=headers, files=files, data=data, timeout=min(15, remaining))
                     if res.status_code == 200:
+                        payload = res.json()
+                        if _embedded_billing_failure(payload):
+                            stop_models = True
+                            break
+                        text = payload.get("text") if isinstance(payload, dict) else None
+                        if not isinstance(text, str):
+                            # Отсутствие поля text — некорректный ответ. Пустая строка — тишина.
+                            break
                         with _stt_lock:
                             _stt_working_model = model
                         self.stt_failure_reported = False
-                        text = res.json().get("text") or ""
                         # whisper на шуме/музыке выдаёт «[BLANK_AUDIO]» и
                         # галлюцинации: в LLM это уходить не должно
                         return "" if _is_speechless(text) else text
@@ -1777,7 +1810,7 @@ class CallSession:
             print(f"[CallSession {self.call_id}] все ключи модели остывают — реплика пропущена", flush=True)
             return None
         key_index = key_order[0]
-        headers = {"Authorization": f"Bearer {LLM_KEYS.key(key_index)}", "Content-Type": "application/json"}
+        headers = {**_auth_headers(LLM_KEYS.key(key_index)), "Content-Type": "application/json"}
         receipts = []
 
         def queue_sentence(sentence):
@@ -1801,7 +1834,6 @@ class CallSession:
                         print(f"[CallSession {self.call_id}] ключ модели #{key_index + 1} отказал — "
                               f"следующая реплика пойдёт другим", flush=True)
                     return None
-                LLM_KEYS.mark_ok(key_index)
                 # SSE всегда в UTF-8, а requests для text/event-stream может
                 # выбрать ISO-8859-1, если сервер не прислал charset.
                 for raw in res.iter_lines():
@@ -1824,9 +1856,16 @@ class CallSession:
                         continue
                     if not isinstance(obj, dict):
                         continue
+                    if _embedded_billing_failure(obj):
+                        LLM_KEYS.mark_dead(key_index)
+                        # Уже произнесённые фразы не должны прозвучать второй раз.
+                        if not full and not fallback_reply:
+                            return None
+                        break
                     choices = obj.get("choices")
                     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                         continue
+                    LLM_KEYS.mark_ok(key_index)
                     message = choices[0].get("message")
                     message_content = message.get("content") if isinstance(message, dict) else None
                     if isinstance(message_content, str) and message_content and not fallback_reply:
@@ -1920,15 +1959,17 @@ class CallSession:
         attempts_per_key = 3 if len(key_order) == 1 else 1
         stop = False
         for key_index in key_order:
-            headers = {"Authorization": f"Bearer {LLM_KEYS.key(key_index)}",
-                       "Content-Type": "application/json"}
+            headers = {**_auth_headers(LLM_KEYS.key(key_index)), "Content-Type": "application/json"}
             for attempt in range(1, attempts_per_key + 1):
                 try:
                     res = self.http.post(f"{LLM_BASE_URL}/chat/completions",
                                     headers=headers, json=payload, timeout=20)
                     if res.status_code == 200:
-                        LLM_KEYS.mark_ok(key_index)
                         data = res.json()
+                        if _embedded_billing_failure(data):
+                            LLM_KEYS.mark_dead(key_index)
+                            last_error = "account unavailable"
+                            break
                         choices = data.get("choices") or []
                         if not choices:
                             last_error = "empty choices"
@@ -1943,6 +1984,7 @@ class CallSession:
                             print(f"[CallSession {self.call_id}] LLM policy refusal, retrying", flush=True)
                             last_error = "policy refusal"
                             continue
+                        LLM_KEYS.mark_ok(key_index)
                         return reply
                     last_error = f"HTTP {res.status_code}: {res.text[:200]}"
                     print(f"[CallSession {self.call_id}] LLM attempt {attempt} -> {last_error}", flush=True)
@@ -1958,7 +2000,8 @@ class CallSession:
                 except Exception as e:
                     last_error = str(e)
                     print(f"[CallSession {self.call_id}] LLM attempt {attempt} error: {e}", flush=True)
-                time.sleep(0.4 * attempt)
+                if attempt < attempts_per_key:
+                    time.sleep(0.4 * attempt)
             if stop:
                 break
         print(f"[CallSession {self.call_id}] LLM gave up: {last_error} (call kept)", flush=True)
@@ -1994,7 +2037,7 @@ class CallSession:
             payload = {"text": text, "reference_id": VOICE_NAME,
                        "format": "wav" if VOICE_FORMAT.lower() == "pcm" else VOICE_FORMAT}
             headers = {
-                "Authorization": f"Bearer {VOICE_API_KEY}",
+                **_auth_headers(VOICE_API_KEY),
                 "Content-Type": "application/json",
             }
             # Fish требует заголовок model: без него платный ключ отвечает 402
@@ -2014,7 +2057,7 @@ class CallSession:
             if VOICE_SPEED:
                 payload["speed"] = VOICE_SPEED
             headers = {
-                "Authorization": f"Bearer {VOICE_API_KEY}",
+                **_auth_headers(VOICE_API_KEY),
                 "Content-Type": "application/json",
             }
             url = f"{VOICE_BASE_URL}/audio/speech"

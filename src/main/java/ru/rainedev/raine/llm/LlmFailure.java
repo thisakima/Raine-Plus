@@ -24,7 +24,7 @@ public final class LlmFailure extends IllegalStateException {
     public boolean retryable() {
         String text = getMessage() == null ? "" : getMessage().toLowerCase(java.util.Locale.ROOT);
         // Слишком длинный запрос повтором не лечится — только сокращением.
-        if (contextOverflow()) {
+        if (contextOverflow() || requiresOperator()) {
             return false;
         }
         // Тело больше потолка BoundedRead — тоже не лечится повтором: шлюз

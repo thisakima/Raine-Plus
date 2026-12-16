@@ -101,6 +101,7 @@ public final class DiaryWriter {
 
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             ChatResponse response = llm.chat(systemPrompt, conversation, null);
+            if (ModelText.invalidMemoryReply(response)) return "";
             if (response.truncated()) {
                 // Обрезанный пересказ — половина разговора; сохранять его и
                 // удалять исходник нельзя. Просим короче и пробуем снова.

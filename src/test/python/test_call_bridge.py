@@ -176,6 +176,52 @@ class CallBridgeTests(unittest.TestCase):
             self.assertFalse(session.active)
             stop_rtc.assert_called_once_with(session)
 
+    def test_quota_is_not_a_rate_limit(self):
+        self.assertTrue(bridge._billing_refusal(429, 'insufficient_quota'))
+        self.assertTrue(bridge._billing_refusal(403, 'недостаточно средств на балансе'))
+        self.assertFalse(bridge._billing_refusal(429, 'rate limit exceeded'))
+
+    def test_stream_error_inside_http_success_rotates_before_fallback(self):
+        session = self.session()
+        class FailedStream(StreamingResponse):
+            def iter_lines(self):
+                yield b'data: {"error":{"status":429,"code":"insufficient_quota"}}'
+        reply = Mock(status_code=200)
+        reply.json.return_value = {"choices": [{"message": {"content": "слушаю"}}]}
+        session.http.post = Mock(side_effect=[FailedStream([]), reply])
+        ring = bridge.KeyRing(["one", "two"])
+        with patch.object(bridge, "LLM_KEYS", ring), patch.object(session, "speak_reply", return_value=True):
+            self.assertEqual("слушаю", session.respond("привет"))
+        self.assertEqual(["Bearer one", "Bearer two"],
+                         [r.kwargs["headers"].get("Authorization") for r in session.http.post.call_args_list])
+        self.assertEqual([1], ring.order())
+
+    def test_non_streaming_embedded_error_and_local_no_auth(self):
+        session = self.session()
+        failure = Mock(status_code=200)
+        failure.json.return_value = {"error": {"code": "invalid_api_key"}}
+        reply = Mock(status_code=200)
+        reply.json.return_value = {"choices": [{"message": {"content": "слушаю"}}]}
+        session.http.post = Mock(side_effect=[failure, reply, reply])
+        ring = bridge.KeyRing(["one", "two"])
+        with patch.object(bridge, "LLM_KEYS", ring):
+            self.assertEqual("слушаю", session.generate_reply("привет"))
+            self.assertEqual([1], ring.order())
+        with patch.object(bridge, "LLM_KEYS", bridge.KeyRing([])):
+            self.assertEqual("слушаю", session.generate_reply("привет"))
+            self.assertNotIn("Authorization", session.http.post.call_args.kwargs["headers"])
+
+    def test_stt_success_without_text_does_not_pin_a_broken_model(self):
+        session = self.session()
+        error = Mock(status_code=200)
+        error.json.return_value = {"error": {"message": "model unsupported"}}
+        good = Mock(status_code=200)
+        good.json.return_value = {"text": "у входа"}
+        session.http.post = Mock(side_effect=[error, good])
+        with patch.object(bridge, "_stt_working_model", None), patch.object(bridge, "HEARING_MODEL", "test"):
+            self.assertEqual("у входа", session._transcribe_wav(b"test", {}))
+            self.assertEqual("whisper-large-v3-turbo", bridge._stt_working_model)
+
     def test_empty_stream_preserves_interruption_for_fallback(self):
         session = self.session()
         session.interrupted = True

@@ -63,7 +63,7 @@ public final class PendingConversations {
         keepFailure(notification, context, reason, true, false);
     }
 
-    public void keepFailure(String notification, List<Message> context, String reason, boolean ownText, boolean impulse) {
+    public Path keepFailure(String notification, List<Message> context, String reason, boolean ownText, boolean impulse) {
         try {
             Path file = dir.resolve("failed-notifications").resolve(System.currentTimeMillis()
                     + "-" + java.util.UUID.randomUUID() + ".json");
@@ -76,6 +76,7 @@ public final class PendingConversations {
             ru.rainedev.raine.storage.AtomicFiles.writeString(file,
                     MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(data));
             log.warn("Необработанное уведомление сохранено: {}", file);
+            return file;
         } catch (IOException failure) {
             throw new java.io.UncheckedIOException("Не удалось сохранить уведомление", failure);
         }
